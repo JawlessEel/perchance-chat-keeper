@@ -120,7 +120,8 @@ test('manifest.json is valid MV3, enforces strict CSP, and references existing f
   const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
   assert.equal(m.manifest_version, 3);
-  assert.equal(m.version, '1.1.0');
+  assert.equal(m.version, '1.1.1');
+  assert.ok(m.description.length <= 132, `CWS description must be <= 132 chars, got ${m.description.length}`);
   assert.ok(m.permissions.includes('unlimitedStorage'));
   assert.ok(m.permissions.includes('storage'));
   assert.equal(m.content_security_policy.extension_pages, "script-src 'self'; object-src 'self'");

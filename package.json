@@ -1,10 +1,11 @@
 {
   "name": "perchance-chat-keeper",
-  "version": "1.0.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "Manifest V3 Chrome extension that protects Perchance chats and stories against browser storage eviction with an eviction-proof vault, add-only folder sync, bulk origin rescue, and 1-click restore.",
   "scripts": {
-    "test": "node --test tests/keeper.test.mjs"
+    "test": "node --test tests/keeper.test.mjs",
+    "package:cws": "node tools/package-cws.mjs"
   }
 }
