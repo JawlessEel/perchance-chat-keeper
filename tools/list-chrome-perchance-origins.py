@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Scan a local Chrome profile's IndexedDB folder for *.perchance.org origins.
+"""Scan a local Chrome profile's IndexedDB folder for runtime <hash>.perchance.org origins.
 
-Outputs a clean JSON list (not committed to git) that can be loaded directly into
+Excludes perchance.org root code-editor drafts and utility/ad helper subdomains by default,
+and outputs a clean JSON list (not committed to git) that can be loaded directly into
 Perchance Chat Keeper's Bulk Origin Rescue panel in vault.html.
 """
 from __future__ import annotations
@@ -13,6 +14,17 @@ import re
 from pathlib import Path
 
 FOLDER_RE = re.compile(r"^https_([a-z0-9.-]*perchance\.org)_0\.indexeddb\.(leveldb|blob)$", re.IGNORECASE)
+
+UTILITY_HOSTS = {
+    "upload.perchance.org",
+    "user-uploads.perchance.org",
+    "comments-plugin.perchance.org",
+    "image-generation.perchance.org",
+    "text-generation.perchance.org",
+    "ai-agent-worker.perchance.org",
+    "ads.perchance.org",
+    "ad-sandbox.perchance.org",
+}
 
 
 def default_idb_dir() -> Path:
@@ -33,7 +45,7 @@ def dir_bytes(path: Path) -> int:
     return total
 
 
-def scan_origins(idb_dir: Path, min_bytes: int = 1024) -> list[dict]:
+def scan_origins(idb_dir: Path, min_bytes: int = 4096, include_editor_root: bool = False) -> list[dict]:
     by_host: dict[str, dict] = {}
     if not idb_dir.is_dir():
         raise FileNotFoundError(f"IndexedDB directory not found: {idb_dir}")
@@ -43,7 +55,9 @@ def scan_origins(idb_dir: Path, min_bytes: int = 1024) -> list[dict]:
         if not m:
             continue
         host = m.group(1).lower()
-        if host in ("ads.perchance.org", "ad-sandbox.perchance.org"):
+        if host in UTILITY_HOSTS:
+            continue
+        if not include_editor_root and host in ("perchance.org", "www.perchance.org"):
             continue
         kind = m.group(2).lower()
         sz = dir_bytes(idb_dir / entry)
@@ -67,6 +81,11 @@ def main() -> None:
     ap.add_argument("--idb-dir", type=Path, default=default_idb_dir(), help="Chrome profile IndexedDB path")
     ap.add_argument("--min-bytes", type=int, default=4096, help="Skip empty origin shells smaller than N bytes")
     ap.add_argument(
+        "--include-editor-root",
+        action="store_true",
+        help="Include https://perchance.org root editor drafts (excluded by default)",
+    )
+    ap.add_argument(
         "--out",
         type=Path,
         default=Path(__file__).resolve().parent / "local-origins.json",
@@ -74,7 +93,7 @@ def main() -> None:
     )
     args = ap.parse_args()
 
-    origins = scan_origins(args.idb_dir, min_bytes=args.min_bytes)
+    origins = scan_origins(args.idb_dir, min_bytes=args.min_bytes, include_editor_root=args.include_editor_root)
     payload = {
         "sourceDir": str(args.idb_dir),
         "minBytes": args.min_bytes,
@@ -84,7 +103,7 @@ def main() -> None:
     }
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8", newline="\n")
-    print(f"Found {payload['count']} non-empty Perchance origin(s) ({payload['totalMB']} MB) -> {args.out}")
+    print(f"Found {payload['count']} runtime Perchance origin(s) ({payload['totalMB']} MB) -> {args.out}")
 
 
 if __name__ == "__main__":

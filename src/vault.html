@@ -15,7 +15,7 @@
     <div class="btn-row" style="margin-top:0">
       <button id="backupOpenBtn" class="primary">Backup Open Perchance Tabs</button>
       <button id="exportAllVaultBtn">Export Full Vault (.json)</button>
-      <label class="btn">
+      <label class="btn" title="Import a DadChat full backup (DCranker-full-backup-*.json), Chat JSON, or Vault bundle">
         Import Backup (.json)
         <input id="importJsonInput" type="file" accept=".json,application/json" hidden>
       </label>
@@ -27,7 +27,7 @@
     <div class="card-header">
       <div>
         <h2 class="card-title">Automatic Disk / Cloud Folder Sync (Add-Only)</h2>
-        <div class="muted">Pick any local folder—or a folder inside Google Drive, Dropbox, OneDrive, or iCloud Drive—to keep permanent add-only JSON snapshots outside Chrome.</div>
+        <div class="muted">Pick any local folder—or a folder inside Google Drive, Dropbox, OneDrive, or iCloud Drive—to keep permanent add-only JSON snapshots plus clean <span class="mono">chats-latest.json</span> story exports outside Chrome.</div>
       </div>
       <span id="folderStatusPill" class="pill">Not Connected</span>
     </div>
@@ -48,7 +48,7 @@
           <input id="searchInput" type="text" placeholder="Filter by slug, character, story, or origin hash..." style="max-width: 270px;">
         </div>
         <div id="originsList" class="list">
-          <div class="muted">No snapshots stored yet. Open a Perchance generator or run Bulk Origin Rescue on the right.</div>
+          <div class="muted">No snapshots stored yet. Open a Perchance generator, import a DadChat backup JSON, or run Bulk Origin Rescue on the right.</div>
         </div>
       </section>
     </div>
@@ -59,10 +59,10 @@
           <h2 class="card-title">Bulk Origin Rescue (Existing Chrome Storage)</h2>
         </div>
         <div class="muted">
-          Transfer existing <span class="mono">&lt;hash&gt;.perchance.org</span> IndexedDB &amp; localStorage origins from this Chrome profile into your eviction-proof Vault and Sync Folder. Load an origin list JSON/TXT or paste one origin/hash per line:
+          Transfer existing <span class="mono">&lt;hash&gt;.perchance.org</span> IndexedDB &amp; localStorage origins from this Chrome profile into your eviction-proof Vault and Sync Folder. Load <span class="mono">tools\local-origins.json</span> or paste one origin/hash per line:
         </div>
         <div class="field" style="margin-top:8px">
-          <textarea id="rescueOriginsBox" placeholder="https://perchance.org&#10;https://1a75b82f570e4fbc2b9dadeb286dab6c.perchance.org"></textarea>
+          <textarea id="rescueOriginsBox" placeholder="https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org&#10;https://d38787112666826a576ee4ee729d93ec.perchance.org"></textarea>
         </div>
         <div class="field">
           <label for="rescueBlobMode">Binary Blob Mode During Rescue</label>
@@ -101,6 +101,10 @@
         <label class="check-row">
           <input id="setRedactSecrets" type="checkbox">
           <span>Redact API keys / tokens when writing JSON snapshots to Disk / Cloud Sync folder</span>
+        </label>
+        <label class="check-row">
+          <input id="setIncludeEditorDrafts" type="checkbox">
+          <span>Also back up <span class="mono">perchance.org</span> root code-editor drafts (50+ MB generator source code — off by default)</span>
         </label>
         <div class="field">
           <label for="setIntervalMin">Background Auto-Backup Interval (minutes)</label>

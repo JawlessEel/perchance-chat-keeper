@@ -1,7 +1,12 @@
 // Eviction-proof extension IndexedDB store (protected by "unlimitedStorage").
 // Shared by background service worker, popup, and full Vault Studio page.
 
-import { VAULT_DB_NAME, VAULT_DB_VERSION } from './config.js';
+import {
+  VAULT_DB_NAME,
+  VAULT_DB_VERSION,
+  isRuntimeGeneratorOrigin,
+  sanitizeFrameUrl
+} from './config.js';
 
 let dbPromise = null;
 
@@ -52,6 +57,7 @@ export function openVaultDb() {
 
 export async function saveSlugMapping(origin, generatorSlug, generatorTitle = '') {
   if (!origin || !generatorSlug) return;
+  if (!isRuntimeGeneratorOrigin(origin, { includeEditorDrafts: false })) return;
   const db = await openVaultDb();
   const tx = db.transaction(['slugMap', 'origins'], 'readwrite');
   const mapStore = tx.objectStore('slugMap');
@@ -111,6 +117,8 @@ export async function storeSnapshotInVault(snapshot, { keepVersions = 10 } = {})
   const snapsStore = tx.objectStore('snapshots');
   const slugStore = tx.objectStore('slugMap');
 
+  snapshot.frameUrl = sanitizeFrameUrl(snapshot.frameUrl || snapshot.origin);
+
   const mapped = await reqToPromise(slugStore.get(snapshot.origin));
   if (mapped) {
     if (!snapshot.generatorSlug && mapped.generatorSlug) snapshot.generatorSlug = mapped.generatorSlug;
@@ -119,12 +127,25 @@ export async function storeSnapshotInVault(snapshot, { keepVersions = 10 } = {})
 
   const prevOrigin = await reqToPromise(originsStore.get(snapshot.origin));
   if (prevOrigin && prevOrigin.latestHash === snapshot.contentHash) {
-    // Update lastCheckedAt / persisted state without duplicating identical snapshot bytes
+    // Update metadata / upgraded v1.1 summary without duplicating identical snapshot bytes
     prevOrigin.lastCheckedAt = snapshot.capturedAt;
     prevOrigin.persisted = Boolean(snapshot.persisted);
     if (snapshot.generatorSlug) prevOrigin.generatorSlug = snapshot.generatorSlug;
     if (snapshot.generatorTitle) prevOrigin.generatorTitle = snapshot.generatorTitle;
+    if (snapshot.summary) prevOrigin.summary = snapshot.summary;
     originsStore.put(prevOrigin);
+
+    if (prevOrigin.latestSnapshotId) {
+      const existingSnap = await reqToPromise(snapsStore.get(prevOrigin.latestSnapshotId));
+      if (existingSnap) {
+        existingSnap.frameUrl = sanitizeFrameUrl(existingSnap.frameUrl || existingSnap.origin);
+        if (snapshot.generatorSlug) existingSnap.generatorSlug = snapshot.generatorSlug;
+        if (snapshot.generatorTitle) existingSnap.generatorTitle = snapshot.generatorTitle;
+        if (snapshot.summary) existingSnap.summary = snapshot.summary;
+        snapsStore.put(existingSnap);
+      }
+    }
+
     await txDone(tx);
     return { stored: false, deduplicated: true, snapshotId: prevOrigin.latestSnapshotId, originMeta: prevOrigin };
   }
@@ -172,6 +193,89 @@ export async function storeSnapshotInVault(snapshot, { keepVersions = 10 } = {})
 
   await txDone(tx);
   return { stored: true, deduplicated: false, snapshotId, snapshot: snapRecord, originMeta };
+}
+
+/**
+ * Removes non-runtime origins (such as `https://perchance.org` 56 MB editor drafts and
+ * `upload.perchance.org` widget frames) from the Vault when `includeEditorDrafts` is false,
+ * sanitizes stored `frameUrl` values, and upgrades `summary` using the latest DadChat/RPG inspector.
+ */
+export async function reconcileVaultOrigins({ includeEditorDrafts = false, summarizeFn = null } = {}) {
+  const db = await openVaultDb();
+  const readTx = db.transaction(['origins', 'snapshots'], 'readonly');
+  const allOrigins = await reqToPromise(readTx.objectStore('origins').getAll());
+  const allSnaps = await reqToPromise(readTx.objectStore('snapshots').getAll());
+
+  const snapsByOrigin = new Map();
+  for (const s of allSnaps) {
+    if (!snapsByOrigin.has(s.origin)) snapsByOrigin.set(s.origin, []);
+    snapsByOrigin.get(s.origin).push(s);
+  }
+
+  let prunedOrigins = 0;
+  let upgradedSummaries = 0;
+  const originsToDelete = [];
+  const snapsToDelete = [];
+  const originsToPut = [];
+  const snapsToPut = [];
+
+  for (const meta of allOrigins) {
+    if (!isRuntimeGeneratorOrigin(meta.origin, { includeEditorDrafts })) {
+      originsToDelete.push(meta.origin);
+      for (const s of snapsByOrigin.get(meta.origin) || []) {
+        snapsToDelete.push(s.id);
+      }
+      prunedOrigins += 1;
+      continue;
+    }
+
+    const originSnaps = (snapsByOrigin.get(meta.origin) || []).sort(
+      (a, b) => (b.capturedAtMs || 0) - (a.capturedAtMs || 0)
+    );
+    for (const s of originSnaps) {
+      let changed = false;
+      const cleanUrl = sanitizeFrameUrl(s.frameUrl || s.origin);
+      if (s.frameUrl !== cleanUrl) {
+        s.frameUrl = cleanUrl;
+        changed = true;
+      }
+      if (summarizeFn && (!s.summary || s.summary.isDadChat === undefined)) {
+        s.summary = summarizeFn(s);
+        changed = true;
+      }
+      if (changed) snapsToPut.push(s);
+    }
+
+    const latest = originSnaps[0];
+    if (latest && summarizeFn && (!meta.summary || meta.summary.isDadChat === undefined)) {
+      meta.summary = latest.summary || summarizeFn(latest);
+      if (!meta.generatorSlug && meta.summary.inferredSlug) {
+        meta.generatorSlug = meta.summary.inferredSlug;
+      }
+      originsToPut.push(meta);
+      upgradedSummaries += 1;
+    }
+  }
+
+  // Also catch any orphan non-runtime snapshots
+  for (const s of allSnaps) {
+    if (!isRuntimeGeneratorOrigin(s.origin, { includeEditorDrafts }) && !snapsToDelete.includes(s.id)) {
+      snapsToDelete.push(s.id);
+    }
+  }
+
+  if (originsToDelete.length || snapsToDelete.length || originsToPut.length || snapsToPut.length) {
+    const writeTx = db.transaction(['origins', 'snapshots'], 'readwrite');
+    const oStore = writeTx.objectStore('origins');
+    const sStore = writeTx.objectStore('snapshots');
+    for (const o of originsToDelete) oStore.delete(o);
+    for (const id of snapsToDelete) sStore.delete(id);
+    for (const o of originsToPut) oStore.put(o);
+    for (const s of snapsToPut) sStore.put(s);
+    await txDone(writeTx);
+  }
+
+  return { prunedOrigins, upgradedSummaries };
 }
 
 export async function markOriginDiskSynced(origin, snapshotId, contentHash) {

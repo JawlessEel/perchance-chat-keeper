@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "Perchance Chat Keeper",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "minimum_chrome_version": "116",
-  "description": "Locks Perchance browser storage against silent eviction, auto-backs up chats and stories to an eviction-proof vault and local/cloud folder, and restores in one click.",
+  "description": "Locks Perchance browser storage against silent eviction, auto-backs up chats and DadChat stories to an eviction-proof vault and local/cloud folder, and exports/restores dad-full JSON in one click.",
   "icons": {
     "16": "icons/icon-16.png",
     "32": "icons/icon-32.png",
@@ -60,7 +60,7 @@
       "js": [
         "src/content-agent.js"
       ],
-      "run_at": "document_idle",
+      "run_at": "document_end",
       "all_frames": true
     }
   ]

@@ -1,4 +1,11 @@
-import { computeContentHash, originToShortId, summarizeSnapshot } from './codec.js';
+import { isRuntimeGeneratorOrigin } from './config.js';
+import {
+  computeContentHash,
+  convertExternalExportToSnapshot,
+  extractPortableChatExport,
+  originToShortId,
+  summarizeSnapshot
+} from './codec.js';
 import {
   clearSyncDirHandle,
   deleteOriginFromVault,
@@ -39,6 +46,7 @@ const rescueStatus = document.getElementById('rescueStatus');
 const setAutoPersist = document.getElementById('setAutoPersist');
 const setAutoBackup = document.getElementById('setAutoBackup');
 const setRedactSecrets = document.getElementById('setRedactSecrets');
+const setIncludeEditorDrafts = document.getElementById('setIncludeEditorDrafts');
 const setIntervalMin = document.getElementById('setIntervalMin');
 const setKeepVersions = document.getElementById('setKeepVersions');
 const setTipLabel = document.getElementById('setTipLabel');
@@ -67,19 +75,27 @@ function fmtDate(iso) {
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString();
 }
 
+function sleep(ms) {
+  return new Promise(r => setTimeout(r, ms));
+}
+
 function normalizeOriginEntry(line) {
   const s = String(line || '').trim();
   if (!s) return null;
-  if (/^https:\/\/([a-z0-9-]+\.)?perchance\.org$/i.test(s)) return s.toLowerCase();
-  if (/^https:\/\/([a-z0-9-]+\.)?perchance\.org\//i.test(s)) {
-    try { return new URL(s).origin.toLowerCase(); } catch { return null; }
+  let candidate = null;
+  if (/^https:\/\/([a-z0-9-]+\.)?perchance\.org$/i.test(s)) {
+    candidate = s.toLowerCase();
+  } else if (/^https:\/\/([a-z0-9-]+\.)?perchance\.org\//i.test(s)) {
+    try { candidate = new URL(s).origin.toLowerCase(); } catch { candidate = null; }
+  } else {
+    const mFolder = /^https_([a-z0-9.-]*perchance\.org)_0\.indexeddb\.(?:leveldb|blob)$/i.exec(s);
+    if (mFolder) candidate = `https://${mFolder[1].toLowerCase()}`;
+    else if (/^[a-f0-9]{32}$/i.test(s)) candidate = `https://${s.toLowerCase()}.perchance.org`;
+    else if (/^[a-z0-9-]+\.perchance\.org$/i.test(s)) candidate = `https://${s.toLowerCase()}`;
   }
-  // Also accept Chrome IndexedDB folder names like https_1a75b82f...perchance.org_0.indexeddb.leveldb
-  const mFolder = /^https_([a-z0-9.-]*perchance\.org)_0\.indexeddb\.(?:leveldb|blob)$/i.exec(s);
-  if (mFolder) return `https://${mFolder[1].toLowerCase()}`;
-  if (/^[a-f0-9]{32}$/i.test(s)) return `https://${s.toLowerCase()}.perchance.org`;
-  if (/^[a-z0-9-]+\.perchance\.org$/i.test(s)) return `https://${s.toLowerCase()}`;
-  return null;
+  if (!candidate) return null;
+  const allowEditor = Boolean(currentSettings && currentSettings.includeEditorDrafts);
+  return isRuntimeGeneratorOrigin(candidate, { includeEditorDrafts: allowEditor }) ? candidate : null;
 }
 
 async function refreshFolderUi() {
@@ -128,7 +144,9 @@ function renderOrigins() {
   if (filtered.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = q ? 'No matching saved origins.' : 'No snapshots stored yet. Open a Perchance generator or run Bulk Origin Rescue.';
+    empty.textContent = q
+      ? 'No matching saved origins.'
+      : 'No snapshots stored yet. Open a Perchance generator, import a DadChat backup, or run Bulk Origin Rescue.';
     originsList.appendChild(empty);
     return;
   }
@@ -150,15 +168,20 @@ function renderOrigins() {
     const sub = document.createElement('div');
     sub.className = 'list-item-sub';
     const s = meta.summary || {};
-    const parts = [
-      meta.origin,
-      `${s.dbCount || 0} DBs / ${s.recordCount || 0} recs / ${s.localStorageCount || 0} LS`,
-      fmtBytes(meta.approxBytes),
-      `Saved ${fmtDate(meta.latestCapturedAt)}`
-    ];
-    if (s.threadCount) parts.splice(1, 0, `${s.threadCount} threads`);
-    if (s.storyCount) parts.splice(1, 0, `${s.storyCount} stories`);
-    if (s.galleryItemCount) parts.splice(1, 0, `${s.galleryItemCount} gallery items`);
+    const parts = [meta.origin];
+    if (s.threadCount) {
+      let threadDesc = `${s.threadCount} stories/threads`;
+      if (s.messageOrNodeCount) threadDesc += ` (${s.messageOrNodeCount} nodes)`;
+      if (s.saveSlotCount && s.saveSlotThreadCount) threadDesc += ` [${s.saveSlotCount} save slot]`;
+      parts.push(threadDesc);
+    }
+    if (s.storyCount) parts.push(`${s.storyCount} RPG stories`);
+    if (s.characterCount) parts.push(`${s.characterCount} chars`);
+    if (s.lorebookCount) parts.push(`${s.lorebookCount} lore/world entries`);
+    if (s.galleryItemCount) parts.push(`${s.galleryItemCount} gallery items`);
+    parts.push(`${s.dbCount || 0} DBs / ${s.recordCount || 0} recs`);
+    parts.push(fmtBytes(meta.approxBytes));
+    parts.push(`Saved ${fmtDate(meta.latestCapturedAt)}`);
     if (meta.lastDiskSyncedHash === meta.latestHash) parts.push('Disk Synced ✓');
     sub.textContent = parts.join(' · ');
 
@@ -169,7 +192,7 @@ function renderOrigins() {
       const sample = document.createElement('div');
       sample.className = 'list-item-sub';
       sample.style.color = '#34d399';
-      sample.textContent = `Titles/Chars: ${s.sampleTitles.slice(0, 5).join(', ')}`;
+      sample.textContent = `Stories: ${s.sampleTitles.slice(0, 6).join(' · ')}`;
       main.appendChild(sample);
     }
 
@@ -177,19 +200,43 @@ function renderOrigins() {
     actions.className = 'btn-row';
     actions.style.marginTop = '0';
 
-    const restoreBtn = document.createElement('button');
-    restoreBtn.className = 'primary';
-    restoreBtn.textContent = 'Restore';
-    restoreBtn.title = 'Restore this snapshot back into Chrome storage for this Perchance origin';
-    restoreBtn.addEventListener('click', () => restoreOriginSnapshot(meta));
-
-    const dlBtn = document.createElement('button');
-    dlBtn.textContent = 'JSON';
-    dlBtn.addEventListener('click', async () => {
+    const chatDlBtn = document.createElement('button');
+    chatDlBtn.className = 'primary';
+    chatDlBtn.textContent = 'Chat JSON';
+    chatDlBtn.title = 'Download clean stories/chats JSON (DadChat dad-full export or Perchance chats — zero generator source code)';
+    chatDlBtn.addEventListener('click', async () => {
       const snap = await getLatestSnapshotForOrigin(meta.origin);
       if (!snap) return;
-      downloadJsonObject(snap, `perchance-${meta.generatorSlug || originToShortId(meta.origin)}.json`);
+      const slug = meta.generatorSlug || originToShortId(meta.origin);
+      const portable = extractPortableChatExport(snap, { redactSecrets: false }) || snap;
+      const suffix = portable.type === 'dad-full' ? 'dad-full-backup' : 'chats';
+      downloadJsonObject(portable, `${slug}-${suffix}.json`);
     });
+    actions.appendChild(chatDlBtn);
+
+    if (!String(meta.origin || '').startsWith('imported://')) {
+      const restoreBtn = document.createElement('button');
+      restoreBtn.textContent = 'Restore';
+      restoreBtn.title = 'Merge/restore this snapshot back into its original <hash>.perchance.org Chrome storage';
+      restoreBtn.addEventListener('click', () => restoreOriginSnapshot(meta));
+      actions.appendChild(restoreBtn);
+    }
+
+    const mergeTabBtn = document.createElement('button');
+    mergeTabBtn.textContent = 'Merge to Open Tab';
+    mergeTabBtn.title = 'Merge these stories & characters into an open Perchance generator tab (great for imported DadChat backups or upgraded generators)';
+    mergeTabBtn.addEventListener('click', () => mergeSnapshotIntoOpenPerchanceTab(meta));
+    actions.appendChild(mergeTabBtn);
+
+    const rawDlBtn = document.createElement('button');
+    rawDlBtn.textContent = 'Raw IDB';
+    rawDlBtn.title = 'Download raw structured-clone IndexedDB + localStorage snapshot wrapper';
+    rawDlBtn.addEventListener('click', async () => {
+      const snap = await getLatestSnapshotForOrigin(meta.origin);
+      if (!snap) return;
+      downloadJsonObject(snap, `perchance-raw-idb-${meta.generatorSlug || originToShortId(meta.origin)}.json`);
+    });
+    actions.appendChild(rawDlBtn);
 
     const delBtn = document.createElement('button');
     delBtn.className = 'danger';
@@ -200,9 +247,6 @@ function renderOrigins() {
       await deleteOriginFromVault(meta.origin);
       await loadVaultOrigins();
     });
-
-    actions.appendChild(restoreBtn);
-    actions.appendChild(dlBtn);
     actions.appendChild(delBtn);
 
     row.appendChild(main);
@@ -242,19 +286,33 @@ function waitForTabComplete(tabId, timeoutMs = 12000) {
   });
 }
 
+async function sendTabMessageWithRetry(tabId, payload, maxAttempts = 6, delayMs = 350) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      const res = await chrome.tabs.sendMessage(tabId, payload);
+      if (res) return res;
+    } catch (err) {
+      lastErr = err;
+    }
+    await sleep(delayMs);
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
 async function restoreOriginSnapshot(meta) {
   const snap = await getLatestSnapshotForOrigin(meta.origin);
   if (!snap) {
     notify('Snapshot not found in vault.');
     return;
   }
-  notify(`Restoring ${meta.generatorSlug || meta.origin} into Chrome storage...`);
+  notify(`Restoring & merging ${meta.generatorSlug || meta.origin} into Chrome storage...`);
   let helperTab = null;
   try {
-    // Open target origin directly in a temporary background tab so content-agent runs under exact origin
     helperTab = await chrome.tabs.create({ url: `${snap.origin}/`, active: false });
     await waitForTabComplete(helperTab.id, 12000);
-    const res = await chrome.tabs.sendMessage(helperTab.id, {
+    const res = await sendTabMessageWithRetry(helperTab.id, {
       type: 'PCK_RESTORE_FRAME',
       targetOrigin: snap.origin,
       snapshot: snap,
@@ -263,7 +321,7 @@ async function restoreOriginSnapshot(meta) {
     });
     if (res && res.ok) {
       notify(
-        `Restored ${res.idbRecords} IndexedDB records and ${res.lsRestored} localStorage keys into ${snap.origin}. ` +
+        `Restored ${res.idbRecords} IndexedDB record(s) and ${res.lsRestored} localStorage key(s) into ${snap.origin}. ` +
         (meta.generatorSlug ? `Opening perchance.org/${meta.generatorSlug}...` : 'Reload any open Perchance tab to view.')
       );
       if (meta.generatorSlug) {
@@ -281,6 +339,49 @@ async function restoreOriginSnapshot(meta) {
   }
 }
 
+async function mergeSnapshotIntoOpenPerchanceTab(meta) {
+  const snap = await getLatestSnapshotForOrigin(meta.origin);
+  if (!snap) {
+    notify('Snapshot not found in vault.');
+    return;
+  }
+  const tabs = await chrome.tabs.query({
+    url: ['https://perchance.org/*', 'https://*.perchance.org/*']
+  });
+  if (tabs.length === 0) {
+    notify('Open the target Perchance generator tab (e.g. perchance.org/dad-chat-ranker) first, then click "Merge to Open Tab".');
+    return;
+  }
+
+  // Prefer an open tab matching generatorSlug if present, otherwise the most recently active Perchance tab
+  let targetTab = tabs.find(t => meta.generatorSlug && t.url && t.url.toLowerCase().includes(`/${meta.generatorSlug.toLowerCase()}`));
+  if (!targetTab) {
+    targetTab = tabs.find(t => t.active) || tabs[0];
+  }
+
+  try {
+    const res = await sendTabMessageWithRetry(targetTab.id, {
+      type: 'PCK_RESTORE_FRAME',
+      allowAnyRuntimeOrigin: true,
+      snapshot: snap,
+      options: { clearExisting: false },
+      reloadAfter: true
+    }, 4, 300);
+
+    if (res && res.ok) {
+      const s = snap.summary || {};
+      notify(
+        `Merged ${s.threadCount || res.idbRecords} stories/records into open tab "${targetTab.title || targetTab.url}" (${res.origin}) and reloaded the generator frame.`
+      );
+      await chrome.tabs.update(targetTab.id, { active: true }).catch(() => {});
+    } else {
+      notify('Could not reach the runtime generator iframe in that tab. Reload the Perchance tab once, wait for the generator to appear, and click "Merge to Open Tab" again.');
+    }
+  } catch (err) {
+    notify(`Merge to open tab failed (reload the Perchance tab once so Chat Keeper attaches): ${err && err.message ? err.message : err}`);
+  }
+}
+
 // --- Folder Sync Controls ---
 chooseFolderBtn.addEventListener('click', async () => {
   if (typeof window.showDirectoryPicker !== 'function') {
@@ -291,10 +392,10 @@ chooseFolderBtn.addEventListener('click', async () => {
     const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
     await saveSyncDirHandle(handle);
     await refreshFolderUi();
-    notify(`Connected sync folder "${handle.name}". Flushing vault snapshots...`);
+    notify(`Connected sync folder "${handle.name}". Flushing vault snapshots & chats-latest.json exports...`);
     const res = await chrome.runtime.sendMessage({ type: 'PCK_FLUSH_TO_DISK' });
     if (res && res.ok) {
-      notify(`Folder "${handle.name}" synced: ${res.written} new snapshot(s) written, ${res.skipped} unchanged.`);
+      notify(`Folder "${handle.name}" synced: ${res.written} new snapshot(s) written, ${res.skipped} current.`);
       await loadVaultOrigins();
     }
   } catch (err) {
@@ -312,7 +413,7 @@ reauthFlushBtn.addEventListener('click', async () => {
   if (perm === 'granted') {
     const res = await chrome.runtime.sendMessage({ type: 'PCK_FLUSH_TO_DISK' });
     if (res && res.ok) {
-      notify(`Re-authorized "${rec.name}": ${res.written} written, ${res.skipped} unchanged.`);
+      notify(`Re-authorized "${rec.name}": ${res.written} written, ${res.skipped} current.`);
       await loadVaultOrigins();
     }
   }
@@ -342,11 +443,15 @@ disconnectFolderBtn.addEventListener('click', async () => {
 // --- Backup Open / Export / Import ---
 backupOpenBtn.addEventListener('click', async () => {
   backupOpenBtn.disabled = true;
-  notify('Capturing all open Perchance tabs...');
+  notify('Capturing all open Perchance generator frames...');
   try {
     const res = await chrome.runtime.sendMessage({ type: 'PCK_BACKUP_ALL_OPEN' });
-    const saved = ((res && res.results) || []).filter(r => r && !r.empty).length;
-    notify(`Captured ${saved} non-empty Perchance frame(s).`);
+    const saved = ((res && res.results) || []).filter(r => r && !r.empty);
+    const totalStories = saved.reduce(
+      (acc, r) => acc + ((r.summary && (r.summary.threadCount + r.summary.storyCount)) || 0),
+      0
+    );
+    notify(`Captured ${saved.length} runtime generator frame(s) (${totalStories} stories/threads found).`);
     await loadVaultOrigins();
   } finally {
     backupOpenBtn.disabled = false;
@@ -376,22 +481,37 @@ importJsonInput.addEventListener('change', async () => {
   if (!file) return;
   try {
     const parsed = JSON.parse(await file.text());
-    const list = parsed.format === 'perchance-chat-keeper-vault-bundle' && Array.isArray(parsed.snapshots)
-      ? parsed.snapshots
-      : (parsed.origin && (parsed.databases || parsed.localStorage) ? [parsed] : []);
+    let list = [];
+    if (parsed && parsed.format === 'perchance-chat-keeper-vault-bundle' && Array.isArray(parsed.snapshots)) {
+      list = parsed.snapshots
+        .map(s => convertExternalExportToSnapshot(s, { filename: file.name }))
+        .filter(Boolean);
+    } else {
+      const converted = convertExternalExportToSnapshot(parsed, { filename: file.name });
+      if (converted) list = [converted];
+    }
+
     if (list.length === 0) {
-      notify('Unrecognized JSON backup file.');
+      notify('Unrecognized JSON file. Supported formats: DadChat full backup (type "dad-full" / DCranker-full-backup-*.json), Perchance Chat JSON, or Chat Keeper Vault snapshots.');
       return;
     }
+
     let imported = 0;
+    let totalThreads = 0;
+    let totalChars = 0;
     const dirRec = await getSyncDirRecord();
+
     for (const snap of list) {
-      snap.summary = snap.summary || summarizeSnapshot(snap);
-      snap.contentHash = snap.contentHash || (await computeContentHash(snap));
+      snap.summary = summarizeSnapshot(snap);
+      snap.contentHash = await computeContentHash(snap);
+      totalThreads += (snap.summary.threadCount || 0) + (snap.summary.storyCount || 0);
+      totalChars += snap.summary.characterCount || 0;
+
       const vRes = await storeSnapshotInVault(snap, {
         keepVersions: (currentSettings && currentSettings.keepVersionsPerOrigin) || 10
       });
       imported += 1;
+
       if (dirRec && dirRec.handle) {
         const dRes = await syncSnapshotToFolder(dirRec.handle, snap, {
           redactSecretsOnDisk: !currentSettings || currentSettings.redactSecretsOnDisk,
@@ -400,7 +520,11 @@ importJsonInput.addEventListener('change', async () => {
         if (dRes.synced) await markOriginDiskSynced(snap.origin, vRes.snapshotId, snap.contentHash);
       }
     }
-    notify(`Imported ${imported} snapshot(s) into Vault.`);
+
+    notify(
+      `Imported ${imported} backup(s) (${totalThreads} stories/threads, ${totalChars} characters) into Vault` +
+      `${dirRec && dirRec.handle ? ' & Sync Folder' : ''}. Use "Chat JSON" to export or "Merge to Open Tab" to load into any live DadChat tab.`
+    );
     await loadVaultOrigins();
   } catch (err) {
     notify(`Import failed: ${err.message || err}`);
@@ -419,14 +543,16 @@ loadOriginListInput.addEventListener('change', async () => {
     if (text.trim().startsWith('[') || text.trim().startsWith('{')) {
       const parsed = JSON.parse(text);
       const arr = Array.isArray(parsed) ? parsed : (parsed.origins || []);
-      origins = arr.map(x => (typeof x === 'string' ? normalizeOriginEntry(x) : normalizeOriginEntry(x && x.origin))).filter(Boolean);
+      origins = arr
+        .map(x => (typeof x === 'string' ? normalizeOriginEntry(x) : normalizeOriginEntry(x && x.origin)))
+        .filter(Boolean);
     } else {
       origins = text.split(/\r?\n/).map(normalizeOriginEntry).filter(Boolean);
     }
     const uniq = Array.from(new Set(origins));
     rescueOriginsBox.value = uniq.join('\n');
     rescueStatus.hidden = false;
-    rescueStatus.textContent = `Loaded ${uniq.length} unique Perchance origin(s) ready to sweep.`;
+    rescueStatus.textContent = `Loaded ${uniq.length} runtime generator origin(s) ready to sweep (editor/utility subdomains automatically excluded).`;
   } catch (err) {
     rescueStatus.hidden = false;
     rescueStatus.textContent = `Failed to parse origin list: ${err.message || err}`;
@@ -445,7 +571,7 @@ startRescueBtn.addEventListener('click', async () => {
   );
   if (origins.length === 0) {
     rescueStatus.hidden = false;
-    rescueStatus.textContent = 'Paste or load at least one *.perchance.org origin first.';
+    rescueStatus.textContent = 'Paste or load at least one runtime <hash>.perchance.org origin first.';
     return;
   }
 
@@ -458,6 +584,7 @@ startRescueBtn.addEventListener('click', async () => {
 
   const blobMode = rescueBlobMode.value;
   let rescued = 0;
+  let rescuedStories = 0;
   let empty = 0;
   let errors = 0;
   let synced = 0;
@@ -470,12 +597,13 @@ startRescueBtn.addEventListener('click', async () => {
       const origin = origins[i];
       const pct = Math.round(((i + 1) / origins.length) * 100);
       rescueProgressBar.style.width = `${pct}%`;
-      rescueStatus.textContent = `[${i + 1}/${origins.length}] Sweeping ${origin} ... (rescued: ${rescued}, empty: ${empty}, disk-synced: ${synced})`;
+      rescueStatus.textContent =
+        `[${i + 1}/${origins.length}] Sweeping ${origin} ... (rescued: ${rescued} origins / ${rescuedStories} stories, empty: ${empty}, disk-synced: ${synced})`;
 
       try {
         await chrome.tabs.update(workerTab.id, { url: `${origin}/` });
         await waitForTabComplete(workerTab.id, 10000);
-        const cap = await chrome.tabs.sendMessage(workerTab.id, {
+        const cap = await sendTabMessageWithRetry(workerTab.id, {
           type: 'PCK_CAPTURE_FRAME',
           targetOrigin: origin,
           options: {
@@ -483,7 +611,7 @@ startRescueBtn.addEventListener('click', async () => {
             maxBlobBytes: (currentSettings && currentSettings.maxAutoBlobBytes) || 512 * 1024,
             requestPersist: true
           }
-        });
+        }, 6, 350);
 
         if (cap && cap.ok && cap.snapshot) {
           const ing = await chrome.runtime.sendMessage({
@@ -493,6 +621,9 @@ startRescueBtn.addEventListener('click', async () => {
           });
           if (ing && ing.ok && !ing.empty) {
             rescued += 1;
+            if (ing.summary) {
+              rescuedStories += (ing.summary.threadCount || 0) + (ing.summary.storyCount || 0);
+            }
             if (ing.diskSync && ing.diskSync.synced) synced += 1;
           } else {
             empty += 1;
@@ -504,7 +635,7 @@ startRescueBtn.addEventListener('click', async () => {
         errors += 1;
       }
 
-      if ((i + 1) % 10 === 0) {
+      if ((i + 1) % 8 === 0) {
         await loadVaultOrigins();
       }
     }
@@ -517,7 +648,7 @@ startRescueBtn.addEventListener('click', async () => {
     await loadVaultOrigins();
     rescueStatus.textContent =
       `${stopRescueRequested ? 'Stopped' : 'Complete'}: swept ${origins.length} origin(s) -> ` +
-      `${rescued} with saved data rescued into Vault (${synced} written to Sync Folder), ${empty} empty, ${errors} unreachable.`;
+      `${rescued} origins with data (${rescuedStories} stories/threads rescued, ${synced} written to Sync Folder), ${empty} empty, ${errors} unreachable.`;
   }
 });
 
@@ -529,6 +660,7 @@ async function loadSettingsUi() {
   setAutoPersist.checked = currentSettings.autoPersistLock;
   setAutoBackup.checked = currentSettings.autoBackupEnabled;
   setRedactSecrets.checked = currentSettings.redactSecretsOnDisk;
+  setIncludeEditorDrafts.checked = Boolean(currentSettings.includeEditorDrafts);
   setIntervalMin.value = currentSettings.autoBackupMinutes;
   setKeepVersions.value = currentSettings.keepVersionsPerOrigin;
   setTipLabel.value = currentSettings.tipLabel;
@@ -544,6 +676,7 @@ saveSettingsBtn.addEventListener('click', async () => {
       autoPersistLock: setAutoPersist.checked,
       autoBackupEnabled: setAutoBackup.checked,
       redactSecretsOnDisk: setRedactSecrets.checked,
+      includeEditorDrafts: setIncludeEditorDrafts.checked,
       autoBackupMinutes: Number(setIntervalMin.value),
       keepVersionsPerOrigin: Number(setKeepVersions.value),
       tipLabel: setTipLabel.value,
@@ -554,6 +687,7 @@ saveSettingsBtn.addEventListener('click', async () => {
     currentSettings = res.settings;
     tipBtn.href = currentSettings.tipUrl;
     tipBtn.textContent = `♥ ${currentSettings.tipLabel}`;
+    await loadVaultOrigins();
     notify('Settings saved.');
   }
 });
@@ -561,5 +695,7 @@ saveSettingsBtn.addEventListener('click', async () => {
 searchInput.addEventListener('input', renderOrigins);
 
 (async function init() {
-  await Promise.all([loadSettingsUi(), refreshFolderUi(), loadVaultOrigins()]);
+  await chrome.runtime.sendMessage({ type: 'PCK_RECONCILE_VAULT' }).catch(() => null);
+  await loadSettingsUi();
+  await Promise.all([refreshFolderUi(), loadVaultOrigins()]);
 })();

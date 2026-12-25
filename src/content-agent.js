@@ -5,9 +5,27 @@
   if (window.__pckContentAgentInstalled) return;
   window.__pckContentAgentInstalled = true;
 
+  const UTILITY_HOSTS = new Set([
+    'upload.perchance.org',
+    'user-uploads.perchance.org',
+    'comments-plugin.perchance.org',
+    'image-generation.perchance.org',
+    'text-generation.perchance.org',
+    'ai-agent-worker.perchance.org',
+    'ads.perchance.org',
+    'ad-sandbox.perchance.org'
+  ]);
+
+  const HOST = (window.location.hostname || '').toLowerCase();
+  if (UTILITY_HOSTS.has(HOST)) return;
+
   const TAG = '__pckType';
   const ORIGIN = window.location.origin;
-  const IS_TOP_PERCHANCE = window.location.hostname === 'perchance.org';
+  const IS_TOP_PERCHANCE = HOST === 'perchance.org' || HOST === 'www.perchance.org';
+
+  function cleanFrameUrl() {
+    return `${window.location.origin}${window.location.pathname}`;
+  }
 
   function bytesToBase64(u8) {
     let bin = '';
@@ -180,23 +198,25 @@
     return out;
   }
 
-  function detectTopSlug() {
-    if (!IS_TOP_PERCHANCE) return '';
+  function detectFrameSlug() {
     const seg = window.location.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
-    if (!seg || seg === 'hub' || seg === 'generators' || seg.endsWith('.html')) return '';
+    if (!seg || seg === 'hub' || seg === 'generators' || seg === 'embed' || seg === 'api' || seg.endsWith('.html')) {
+      return '';
+    }
     return seg;
   }
 
   function reportEmbeddedFrames() {
     if (!IS_TOP_PERCHANCE) return;
-    const slug = detectTopSlug();
+    const slug = detectFrameSlug();
     if (!slug) return;
     const title = (document.title || '').replace(/\s*[―—|-]\s*Perchance.*$/i, '').trim();
     const iframes = document.querySelectorAll('iframe[src*=".perchance.org"]');
     for (const frame of iframes) {
       try {
         const u = new URL(frame.src, window.location.href);
-        if (/^[a-z0-9-]+\.perchance\.org$/i.test(u.hostname) && u.hostname !== 'perchance.org') {
+        const h = u.hostname.toLowerCase();
+        if (/^[a-z0-9-]+\.perchance\.org$/i.test(h) && h !== 'perchance.org' && h !== 'www.perchance.org' && !UTILITY_HOSTS.has(h)) {
           chrome.runtime.sendMessage({
             type: 'PCK_MAP_ORIGIN',
             origin: u.origin,
@@ -346,14 +366,15 @@
       }
     } catch { /* ignore */ }
 
-    const slug = IS_TOP_PERCHANCE ? detectTopSlug() : '';
-    const title = (document.title || '').replace(/\s*[―—|-]\s*Perchance.*$/i, '').trim();
+    const slug = detectFrameSlug();
+    const rawTitle = (document.title || '').replace(/\s*[―—|-]\s*Perchance.*$/i, '').trim();
+    const title = /^404\b|not\s+found/i.test(rawTitle) ? '' : rawTitle;
 
     return {
       format: 'perchance-chat-keeper-snapshot',
       version: 1,
       origin: ORIGIN,
-      frameUrl: window.location.href,
+      frameUrl: cleanFrameUrl(),
       isTopFrame: window === window.top,
       generatorSlug: slug,
       generatorTitle: title,
@@ -367,8 +388,70 @@
     };
   }
 
+  function countNodesInThread(t) {
+    if (!t || typeof t !== 'object') return 0;
+    if (t.nodes && typeof t.nodes === 'object') return Object.keys(t.nodes).length;
+    if (Array.isArray(t.messages)) return t.messages.length;
+    return 0;
+  }
+
+  function mergeDadThreadsObject(existingVal, incomingVal) {
+    const base = existingVal && typeof existingVal === 'object' && !Array.isArray(existingVal) ? { ...existingVal } : {};
+    const inc = incomingVal && typeof incomingVal === 'object' && !Array.isArray(incomingVal) ? incomingVal : {};
+    for (const [tid, incThread] of Object.entries(inc)) {
+      if (!incThread || typeof incThread !== 'object') continue;
+      const cur = base[tid];
+      if (!cur || countNodesInThread(incThread) >= countNodesInThread(cur)) {
+        base[tid] = incThread;
+      }
+    }
+    return base;
+  }
+
+  function mergeDadConfigObject(existingCfg, incomingCfg) {
+    if (!existingCfg || typeof existingCfg !== 'object') return incomingCfg;
+    if (!incomingCfg || typeof incomingCfg !== 'object') return existingCfg;
+    const merged = { ...existingCfg, ...incomingCfg };
+    for (const bookKey of ['characterBook', 'worldBook', 'lorebooks']) {
+      const a = existingCfg[bookKey];
+      const b = incomingCfg[bookKey];
+      if (a && typeof a === 'object' && !Array.isArray(a) && b && typeof b === 'object' && !Array.isArray(b)) {
+        merged[bookKey] = { ...a, ...b };
+      } else if (Array.isArray(a) && Array.isArray(b)) {
+        const byId = new Map();
+        for (const item of [...a, ...b]) {
+          if (item && typeof item === 'object') {
+            const k = String(item.id || item.name || item.title || Math.random());
+            byId.set(k, item);
+          }
+        }
+        merged[bookKey] = Array.from(byId.values());
+      }
+    }
+    return merged;
+  }
+
   async function restoreOneDatabase(dbSnap, clearExisting = false) {
     if (!dbSnap || !dbSnap.name || !Array.isArray(dbSnap.stores)) return { restoredRecords: 0, skippedOmitted: 0 };
+
+    // Pre-decode all records synchronously so no async work occurs inside the IDB transaction
+    const preparedStores = [];
+    let skippedOmitted = 0;
+    for (const stSpec of dbSnap.stores) {
+      const decodedRecords = [];
+      for (const rec of stSpec.records || []) {
+        const state = { hasOmittedBinary: false };
+        const val = decodeValue(rec.value, state);
+        if (val === undefined || state.hasOmittedBinary) {
+          skippedOmitted += 1;
+          continue;
+        }
+        const key = decodeValue(rec.key, { hasOmittedBinary: false });
+        decodedRecords.push({ key, val });
+      }
+      preparedStores.push({ stSpec, decodedRecords });
+    }
+
     const probeVersion = await new Promise((resolve) => {
       try {
         const r = indexedDB.open(dbSnap.name);
@@ -390,11 +473,13 @@
       ? Math.max(Number(dbSnap.version) || 1, probeVersion.currentVersion + 1)
       : Math.max(Number(dbSnap.version) || 1, probeVersion.currentVersion || 1);
 
+    const isDadAppDb = /^chatApp-db-kv-plugin$/i.test(dbSnap.name);
+
     return new Promise((resolve, reject) => {
       const req = indexedDB.open(dbSnap.name, targetVersion);
       req.onupgradeneeded = () => {
         const db = req.result;
-        for (const stSpec of dbSnap.stores) {
+        for (const { stSpec } of preparedStores) {
           if (!db.objectStoreNames.contains(stSpec.name)) {
             const createOpts = {};
             if (stSpec.keyPath !== null && stSpec.keyPath !== undefined) createOpts.keyPath = stSpec.keyPath;
@@ -416,34 +501,63 @@
       req.onerror = () => reject(req.error || new Error(`Failed to open ${dbSnap.name} for restore`));
       req.onsuccess = () => {
         const db = req.result;
-        const availableStores = dbSnap.stores.map(s => s.name).filter(n => db.objectStoreNames.contains(n));
+        const availableStores = preparedStores
+          .map(p => p.stSpec.name)
+          .filter(n => db.objectStoreNames.contains(n));
         if (availableStores.length === 0) {
           db.close();
-          resolve({ restoredRecords: 0, skippedOmitted: 0 });
+          resolve({ restoredRecords: 0, skippedOmitted });
           return;
         }
         const tx = db.transaction(availableStores, 'readwrite');
         let restoredRecords = 0;
-        let skippedOmitted = 0;
 
-        for (const stSpec of dbSnap.stores) {
+        for (const { stSpec, decodedRecords } of preparedStores) {
           if (!db.objectStoreNames.contains(stSpec.name)) continue;
           const store = tx.objectStore(stSpec.name);
           if (clearExisting) store.clear();
           const usesInlineKey = store.keyPath !== null && store.keyPath !== undefined;
 
-          for (const rec of stSpec.records || []) {
-            const state = { hasOmittedBinary: false };
-            const val = decodeValue(rec.value, state);
-            if (val === undefined || state.hasOmittedBinary) {
-              skippedOmitted += 1;
-              continue;
+          // Also collect any threads embedded in saveslot:* records so DadChat restores make every story visible immediately
+          let slotThreadsToMerge = null;
+          let slotConfigToMerge = null;
+          if (!clearExisting && isDadAppDb && !usesInlineKey) {
+            for (const item of decodedRecords) {
+              if (typeof item.key === 'string' && item.key.startsWith('saveslot:') && item.val && typeof item.val === 'object') {
+                const slotData = item.val.data && typeof item.val.data === 'object' ? item.val.data : item.val;
+                if (slotData.threads && typeof slotData.threads === 'object') {
+                  slotThreadsToMerge = mergeDadThreadsObject(slotThreadsToMerge, slotData.threads);
+                }
+                if (slotData.config && typeof slotData.config === 'object') {
+                  slotConfigToMerge = mergeDadConfigObject(slotConfigToMerge, slotData.config);
+                }
+              }
             }
-            const key = decodeValue(rec.key, { hasOmittedBinary: false });
+          }
+
+          for (const { key, val } of decodedRecords) {
             try {
-              if (usesInlineKey) store.put(val);
-              else store.put(val, key);
-              restoredRecords += 1;
+              if (!clearExisting && isDadAppDb && !usesInlineKey && key === 'threads' && val && typeof val === 'object') {
+                const combinedIncoming = slotThreadsToMerge ? mergeDadThreadsObject(slotThreadsToMerge, val) : val;
+                const getReq = store.get('threads');
+                getReq.onsuccess = () => {
+                  const merged = mergeDadThreadsObject(getReq.result, combinedIncoming);
+                  store.put(merged, 'threads');
+                };
+                restoredRecords += 1;
+              } else if (!clearExisting && isDadAppDb && !usesInlineKey && key === 'config' && val && typeof val === 'object') {
+                const combinedCfg = slotConfigToMerge ? mergeDadConfigObject(slotConfigToMerge, val) : val;
+                const getReq = store.get('config');
+                getReq.onsuccess = () => {
+                  const merged = mergeDadConfigObject(getReq.result, combinedCfg);
+                  store.put(merged, 'config');
+                };
+                restoredRecords += 1;
+              } else {
+                if (usesInlineKey) store.put(val);
+                else store.put(val, key);
+                restoredRecords += 1;
+              }
             } catch { /* ignore individual record mismatch */ }
           }
         }
@@ -489,6 +603,12 @@
   }
 
   async function pushAutoSnapshot(reason) {
+    // Skip perchance.org top-level code editor root during automatic chat snapshots;
+    // generator chats/stories live inside the <hash>.perchance.org runtime iframe.
+    if (IS_TOP_PERCHANCE) {
+      reportEmbeddedFrames();
+      return;
+    }
     try {
       const snap = await captureFrameSnapshot({ blobMode: 'skip-large', requestPersist: true });
       const hasData = (snap.databases && snap.databases.length > 0) || Object.keys(snap.localStorage || {}).length > 0;
@@ -516,12 +636,13 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!msg || typeof msg !== 'object') return false;
     if (msg.type === 'PCK_PING_FRAME') {
+      reportEmbeddedFrames();
       ensurePersisted(Boolean(msg.requestPersist)).then(st => {
         sendResponse({
           ok: true,
           origin: ORIGIN,
           isTopFrame: window === window.top,
-          generatorSlug: detectTopSlug(),
+          generatorSlug: detectFrameSlug(),
           persisted: st.persisted,
           usage: st.usage
         });
@@ -529,7 +650,12 @@
       return true;
     }
     if (msg.type === 'PCK_BROADCAST_CAPTURE') {
-      captureFrameSnapshot(msg.options || {})
+      const opts = msg.options || {};
+      if (IS_TOP_PERCHANCE && !opts.includeEditorDrafts) {
+        reportEmbeddedFrames();
+        return false;
+      }
+      captureFrameSnapshot(opts)
         .then(snapshot => {
           chrome.runtime.sendMessage({
             type: 'PCK_FRAME_CAPTURE_PUSH',
@@ -548,7 +674,12 @@
       return true;
     }
     if (msg.type === 'PCK_RESTORE_FRAME') {
-      if (msg.targetOrigin && msg.targetOrigin !== ORIGIN) return false;
+      if (msg.allowAnyRuntimeOrigin) {
+        // Only the active runtime generator frame (<hash>.perchance.org), never perchance.org editor root
+        if (IS_TOP_PERCHANCE || UTILITY_HOSTS.has(HOST)) return false;
+      } else if (msg.targetOrigin && msg.targetOrigin !== ORIGIN) {
+        return false;
+      }
       restoreFrameSnapshot(msg.snapshot, msg.options || {})
         .then(res => {
           sendResponse(res);
@@ -569,6 +700,7 @@
     if (document.documentElement) {
       obs.observe(document.documentElement, { childList: true, subtree: true });
     }
+  } else {
+    setTimeout(() => pushAutoSnapshot('initial-idle'), 2200);
   }
-  setTimeout(() => pushAutoSnapshot('initial-idle'), 2200);
 })();

@@ -1,21 +1,22 @@
 # Perchance Chat Keeper
 
-A dark-themed, zero-backend **Manifest V3 Chrome Extension** that stops Chrome from silently wiping Perchance chats, stories, characters, and RPG worlds.
+A dark-themed, zero-backend **Manifest V3 Chrome Extension** that stops Chrome from silently wiping Perchance chats, DadChat (`Dad-CORE v2.0`) stories and save slots, characters, and RPG worlds.
 
 ## What It Does
-1. **Chrome Storage Eviction Lock (`navigator.storage.persist()`):** Reaches inside Perchance's sandboxed `<hash>.perchance.org` iframes (`all_frames: true`) and requests persistent storage so Chrome stops auto-evicting generator data under disk pressure.
-2. **Eviction-Proof Extension Vault (`unlimitedStorage`):** Automatically snapshots active Perchance `IndexedDB` databases and `localStorage` on writes, tab switches, and a background timer into the extension's own `unlimitedStorage` vault (rolling version history with SHA-256 deduplication).
-3. **Add-Only Disk & Cloud Folder Sync:** Pick any folder on your computer—including a folder inside **Google Drive, Dropbox, OneDrive, or iCloud Drive**—and Chat Keeper writes permanent, add-only timestamped `.json` snapshots (`<generator>/snapshots/snap-YYYYMMDD-HHMMSS-<sha8>.json`) with automatic API-key redaction.
-4. **1-Click Restore & Bulk Origin Rescue:** Restore any snapshot straight back into its `<hash>.perchance.org` IndexedDB + `localStorage` in one click, or use **Bulk Origin Rescue** in Vault Studio to sweep and rescue dozens/hundreds of existing `<hash>.perchance.org` origins already sitting in your Chrome profile.
-5. **Built-in Tip Jar Link:** Ships wired to `https://ko-fi.com/jawless` (`♥ Tip Jar`) in the popup and Vault Studio header (customizable in Settings, zero injection onto Perchance pages, Chrome Web Store compliant).
+1. **Chrome Storage Eviction Lock (`navigator.storage.persist()`):** Reaches inside Perchance's sandboxed `<hash>.perchance.org` generator iframes (`all_frames: true`) and requests persistent storage so Chrome stops auto-evicting generator data under disk pressure.
+2. **Runtime Chat Filter (Skips 50+ MB Generator Source Code):** Automatically targets `<hash>.perchance.org` runtime chat/story databases while skipping `perchance.org` root code-editor drafts (`perchance-local-backups-v2` / `weldCompanionFolder`) and helper widgets (`upload.perchance.org`, `comments-plugin.perchance.org`, ad sandboxes).
+3. **Deep DadChat & RPG Story Extraction (`Chat JSON` / `type: "dad-full"`):** Recognizes DadChat `chatApp-db-kv-plugin` active `threads`, **`saveslot:*`** archives, `characterBook`, `worldBook`, and `lorebooks`, plus Perchance RPG `stories-db-kv-plugin` / `storiesMeta-db-kv-plugin`. Clicking **`Chat JSON`** downloads a clean, generator-code-free `type: "dad-full"` backup merging both active and save-slot stories.
+4. **Native DadChat Backup Import & Merge-to-Tab Restore:** **Import Backup (.json)** natively accepts DadChat `DCranker-full-backup-*.json` (`type: "dad-full"`) exports, and **Merge to Open Tab** merges imported or rescued stories and characters straight into any open Perchance generator tab without wiping existing threads.
+5. **Add-Only Disk & Cloud Folder Sync:** Pick any folder on your computer—including a folder inside **Google Drive, Dropbox, OneDrive, or iCloud Drive**—and Chat Keeper writes permanent, add-only timestamped `.json` snapshots plus clean **`chats-latest.json`** story exports with automatic API-key/token redaction.
+6. **Built-in Tip Jar Link:** Ships wired to `https://ko-fi.com/jawless` (`♥ Tip Jar`) in the popup and Vault Studio header (customizable in Settings, zero injection onto Perchance pages, Chrome Web Store compliant).
 
-## Load Unpacked in Chrome
+## Load or Reload Unpacked in Chrome
 1. Open `chrome://extensions` and turn on **Developer mode** (top right).
-2. Click **Load unpacked** and select this repository folder (`D:\projects\perchance-chat-keeper`).
+2. Click **Load unpacked** and select this repository folder (`D:\projects\perchance-chat-keeper`), or click the **Reload (`⟳`)** icon on **Perchance Chat Keeper** after pulling updates.
 3. Click the **Perchance Chat Keeper** shield icon -> **Open Vault & Folder Sync** -> **Choose Sync Folder...** to connect your local or cloud-synced backup folder.
 
 ## Rescuing Existing Chrome Perchance Storage
-To generate a list of all non-empty `*.perchance.org` IndexedDB origins currently stored in your Chrome `Default` profile:
+To generate a list of all non-empty runtime `<hash>.perchance.org` IndexedDB origins currently stored in your Chrome `Default` profile (excluding editor root and utility subdomains):
 
 ```powershell
 python tools\list-chrome-perchance-origins.py

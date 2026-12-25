@@ -2,15 +2,21 @@
 // Coordinates storage-lock persistence, deduplicated Vault saves, automatic disk-folder sync,
 // active tab capture/restore, and sequential Bulk Origin Rescue across existing Chrome origins.
 
-import { ALARM_AUTO_BACKUP, normalizeSettings } from './config.js';
+import {
+  ALARM_AUTO_BACKUP,
+  isRuntimeGeneratorOrigin,
+  normalizeSettings,
+  sanitizeFrameUrl
+} from './config.js';
 import { computeContentHash, summarizeSnapshot } from './codec.js';
 import {
+  getLatestSnapshotForOrigin,
   getSyncDirRecord,
   listVaultOrigins,
   markOriginDiskSynced,
+  reconcileVaultOrigins,
   saveSlugMapping,
-  storeSnapshotInVault,
-  getLatestSnapshotForOrigin
+  storeSnapshotInVault
 } from './vault-db.js';
 import { queryFolderAccess, syncSnapshotToFolder } from './folder-sync.js';
 
@@ -24,6 +30,10 @@ async function saveSettings(partial) {
   const next = normalizeSettings({ ...current, ...partial });
   await chrome.storage.local.set({ settings: next });
   await configureAlarm(next);
+  await reconcileVaultOrigins({
+    includeEditorDrafts: next.includeEditorDrafts,
+    summarizeFn: summarizeSnapshot
+  });
   return next;
 }
 
@@ -50,22 +60,45 @@ async function updateBadge(status, text = '') {
   } catch { /* ignore */ }
 }
 
+function parseTopTabSlugAndTitle(tab) {
+  if (!tab || !tab.url) return { slug: '', title: '' };
+  try {
+    const u = new URL(tab.url);
+    const host = u.hostname.toLowerCase();
+    if (host !== 'perchance.org' && host !== 'www.perchance.org') return { slug: '', title: '' };
+    const seg = u.pathname.replace(/^\/+|\/+$/g, '').split('/')[0] || '';
+    if (!seg || seg === 'hub' || seg === 'generators' || seg === 'embed' || seg.endsWith('.html')) {
+      return { slug: '', title: '' };
+    }
+    const title = String(tab.title || '').replace(/\s*[―—|-]\s*Perchance.*$/i, '').trim();
+    return { slug: seg, title };
+  } catch {
+    return { slug: '', title: '' };
+  }
+}
+
 export async function ingestRawSnapshot(rawSnapshot, settingsOverride = null) {
   if (!rawSnapshot || !rawSnapshot.origin) {
     return { ok: false, reason: 'empty-snapshot' };
   }
+
+  const settings = settingsOverride || (await getSettings());
+  if (!isRuntimeGeneratorOrigin(rawSnapshot.origin, { includeEditorDrafts: settings.includeEditorDrafts })) {
+    return { ok: true, empty: true, skippedNonRuntime: true, origin: rawSnapshot.origin };
+  }
+
   const hasDbs = Array.isArray(rawSnapshot.databases) && rawSnapshot.databases.length > 0;
   const hasLs = rawSnapshot.localStorage && Object.keys(rawSnapshot.localStorage).length > 0;
   if (!hasDbs && !hasLs) {
     return { ok: true, empty: true, origin: rawSnapshot.origin };
   }
 
-  const settings = settingsOverride || (await getSettings());
   const summary = summarizeSnapshot(rawSnapshot);
   const contentHash = await computeContentHash(rawSnapshot);
 
   const enriched = {
     ...rawSnapshot,
+    frameUrl: sanitizeFrameUrl(rawSnapshot.frameUrl || rawSnapshot.origin),
     generatorSlug: rawSnapshot.generatorSlug || summary.inferredSlug || '',
     contentHash,
     summary
@@ -108,20 +141,10 @@ export async function ingestRawSnapshot(rawSnapshot, settingsOverride = null) {
   };
 }
 
-async function captureAllFramesInTab(tabId, options = {}) {
-  let frames = [];
-  try {
-    // Send to top frame & discover all child frames using webNavigation-free tabs messaging:
-    // chrome.tabs.sendMessage without frameId reaches all listening frames, returning the first;
-    // to reach EVERY Perchance iframe reliably, enumerate frames via chrome.scripting or frame-specific messages!
-    // Since we don't need scripting permission if tabs + content_scripts are active, wait:
-    // Without webNavigation/scripting, chrome.tabs.sendMessage(tabId, msg) only returns 1 sendResponse!
-    // So instead, broadcast a trigger message that asks EVERY frame in the tab to push its snapshot via runtime.sendMessage!
-  } catch { /* ignore */ }
-  return frames;
-}
+async function requestTabFramesPush(tabId, options = {}, timeoutMs = 8000) {
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  const parentInfo = parseTopTabSlugAndTitle(tab);
 
-function requestTabFramesPush(tabId, options = {}, timeoutMs = 8000) {
   return new Promise((resolve) => {
     const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const collected = [];
@@ -140,7 +163,16 @@ function requestTabFramesPush(tabId, options = {}, timeoutMs = 8000) {
     function onFrameReply(msg, sender) {
       if (!msg || msg.type !== 'PCK_FRAME_CAPTURE_PUSH' || msg.requestId !== requestId) return;
       if (sender && sender.tab && sender.tab.id === tabId && msg.snapshot) {
-        collected.push(msg.snapshot);
+        const snap = msg.snapshot;
+        if (
+          parentInfo.slug &&
+          isRuntimeGeneratorOrigin(snap.origin, { includeEditorDrafts: false })
+        ) {
+          if (!snap.generatorSlug) snap.generatorSlug = parentInfo.slug;
+          if (!snap.generatorTitle && parentInfo.title) snap.generatorTitle = parentInfo.title;
+          saveSlugMapping(snap.origin, snap.generatorSlug, snap.generatorTitle).catch(() => {});
+        }
+        collected.push(snap);
         if (quietTimer) clearTimeout(quietTimer);
         quietTimer = setTimeout(finish, 650);
       }
@@ -154,7 +186,6 @@ function requestTabFramesPush(tabId, options = {}, timeoutMs = 8000) {
       requestId,
       options
     }).catch(() => {
-      // No content script listening in this tab
       setTimeout(finish, 200);
     });
   });
@@ -171,7 +202,8 @@ async function backupOpenPerchanceTabs(options = {}) {
     const snaps = await requestTabFramesPush(tab.id, {
       blobMode: options.blobMode || settings.blobMode,
       maxBlobBytes: settings.maxAutoBlobBytes,
-      requestPersist: settings.autoPersistLock
+      requestPersist: settings.autoPersistLock,
+      includeEditorDrafts: settings.includeEditorDrafts
     });
     for (const snap of snaps) {
       const res = await ingestRawSnapshot(snap, settings);
@@ -183,6 +215,10 @@ async function backupOpenPerchanceTabs(options = {}) {
 
 export async function flushUnsyncedVaultToDisk() {
   const settings = await getSettings();
+  await reconcileVaultOrigins({
+    includeEditorDrafts: settings.includeEditorDrafts,
+    summarizeFn: summarizeSnapshot
+  });
   const dirRec = await getSyncDirRecord();
   if (!dirRec || !dirRec.handle) return { ok: false, reason: 'no-folder' };
   const perm = await queryFolderAccess(dirRec.handle, false);
@@ -192,10 +228,6 @@ export async function flushUnsyncedVaultToDisk() {
   let written = 0;
   let skipped = 0;
   for (const meta of origins) {
-    if (meta.lastDiskSyncedHash && meta.lastDiskSyncedHash === meta.latestHash) {
-      skipped += 1;
-      continue;
-    }
     const latest = await getLatestSnapshotForOrigin(meta.origin);
     if (!latest) continue;
     const res = await syncSnapshotToFolder(dirRec.handle, latest, {
@@ -212,19 +244,31 @@ export async function flushUnsyncedVaultToDisk() {
   return { ok: true, written, skipped, total: origins.length };
 }
 
-chrome.runtime.onInstalled.addListener(async () => {
-  const settings = await getSettings();
-  await configureAlarm(settings);
+async function bootMaintenance() {
+  try {
+    const settings = await getSettings();
+    await configureAlarm(settings);
+    await reconcileVaultOrigins({
+      includeEditorDrafts: settings.includeEditorDrafts,
+      summarizeFn: summarizeSnapshot
+    });
+    const dirRec = await getSyncDirRecord();
+    if (dirRec && dirRec.handle) {
+      const perm = await queryFolderAccess(dirRec.handle, false);
+      if (perm !== 'granted') await updateBadge('need-perm');
+    }
+  } catch { /* ignore */ }
+}
+
+// Run immediately on service-worker wake/reload so existing Vault records upgrade & prune right away
+bootMaintenance();
+
+chrome.runtime.onInstalled.addListener(() => {
+  bootMaintenance();
 });
 
-chrome.runtime.onStartup.addListener(async () => {
-  const settings = await getSettings();
-  await configureAlarm(settings);
-  const dirRec = await getSyncDirRecord();
-  if (dirRec && dirRec.handle) {
-    const perm = await queryFolderAccess(dirRec.handle, false);
-    if (perm !== 'granted') await updateBadge('need-perm');
-  }
+chrome.runtime.onStartup.addListener(() => {
+  bootMaintenance();
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
@@ -246,11 +290,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === 'PCK_RECONCILE_VAULT') {
+    getSettings()
+      .then(s => reconcileVaultOrigins({ includeEditorDrafts: s.includeEditorDrafts, summarizeFn: summarizeSnapshot }))
+      .then(res => sendResponse({ ok: true, ...res }))
+      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
   if (msg.type === 'PCK_AUTO_SNAPSHOT') {
     getSettings().then(async (settings) => {
       if (!settings.autoBackupEnabled && msg.reason !== 'manual') {
         sendResponse({ ok: true, skipped: true });
         return;
+      }
+      if (sender && sender.tab && msg.snapshot && !msg.snapshot.generatorSlug) {
+        const parentInfo = parseTopTabSlugAndTitle(sender.tab);
+        if (parentInfo.slug && isRuntimeGeneratorOrigin(msg.snapshot.origin, { includeEditorDrafts: false })) {
+          msg.snapshot.generatorSlug = parentInfo.slug;
+          if (!msg.snapshot.generatorTitle && parentInfo.title) {
+            msg.snapshot.generatorTitle = parentInfo.title;
+          }
+        }
       }
       const res = await ingestRawSnapshot(msg.snapshot, settings);
       sendResponse(res);
@@ -276,7 +337,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       const snaps = await requestTabFramesPush(msg.tabId, {
         blobMode: msg.blobMode || settings.blobMode,
         maxBlobBytes: settings.maxAutoBlobBytes,
-        requestPersist: true
+        requestPersist: true,
+        includeEditorDrafts: settings.includeEditorDrafts
       });
       const results = [];
       for (const s of snaps) {

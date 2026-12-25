@@ -1,4 +1,4 @@
-import { originToShortId } from './codec.js';
+import { extractPortableChatExport, originToShortId } from './codec.js';
 import { getLatestSnapshotForOrigin, getSyncDirRecord, listVaultOrigins } from './vault-db.js';
 import { queryFolderAccess } from './folder-sync.js';
 
@@ -35,14 +35,16 @@ function displayLabel(meta) {
   return short.length > 22 ? `${short.slice(0, 12)}...perchance` : short;
 }
 
-function downloadSnapshotJson(snap) {
+function downloadPortableChatJson(snap) {
   const slug = snap.generatorSlug || originToShortId(snap.origin);
   const stamp = (snap.capturedAt || new Date().toISOString()).replace(/[:.]/g, '-');
-  const blob = new Blob([JSON.stringify(snap, null, 2)], { type: 'application/json' });
+  const portable = extractPortableChatExport(snap, { redactSecrets: false }) || snap;
+  const prefix = portable.type === 'dad-full' ? `${slug}-dad-full-backup` : `${slug}-chats`;
+  const blob = new Blob([JSON.stringify(portable, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   chrome.downloads.download({
     url,
-    filename: `perchance-backup-${slug}-${stamp}.json`,
+    filename: `${prefix}-${stamp}.json`,
     saveAs: true
   }, () => {
     setTimeout(() => URL.revokeObjectURL(url), 10000);
@@ -54,8 +56,9 @@ async function refreshVaultSummary() {
   const totalBytes = origins.reduce((acc, o) => acc + (o.approxBytes || 0), 0);
   const totalThreads = origins.reduce((acc, o) => acc + ((o.summary && o.summary.threadCount) || 0), 0);
   const totalStories = origins.reduce((acc, o) => acc + ((o.summary && o.summary.storyCount) || 0), 0);
+  const totalChats = totalThreads + totalStories;
 
-  vaultStats.textContent = `${origins.length} generator origins · ${totalThreads} threads · ${totalStories} stories · ${fmtBytes(totalBytes)} in eviction-proof vault`;
+  vaultStats.textContent = `${origins.length} generator origins · ${totalChats} chats/stories · ${fmtBytes(totalBytes)} in eviction-proof vault`;
 
   const dirRec = await getSyncDirRecord();
   if (!dirRec || !dirRec.handle) {
@@ -76,12 +79,12 @@ async function refreshVaultSummary() {
   if (origins.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No Perchance snapshots captured yet.';
+    empty.textContent = 'No Perchance chat snapshots captured yet.';
     recentList.appendChild(empty);
     return;
   }
 
-  for (const meta of origins.slice(0, 5)) {
+  for (const meta of origins.slice(0, 6)) {
     const row = document.createElement('div');
     row.className = 'list-item';
 
@@ -96,9 +99,12 @@ async function refreshVaultSummary() {
     sub.className = 'list-item-sub';
     const s = meta.summary || {};
     const bits = [];
-    if (s.threadCount) bits.push(`${s.threadCount} threads`);
+    if (s.threadCount) {
+      bits.push(`${s.threadCount} stories${s.messageOrNodeCount ? ` (${s.messageOrNodeCount} nodes)` : ''}`);
+    }
+    if (s.storyCount) bits.push(`${s.storyCount} RPG stories`);
     if (s.characterCount) bits.push(`${s.characterCount} chars`);
-    if (s.storyCount) bits.push(`${s.storyCount} stories`);
+    if (s.galleryItemCount && !s.threadCount && !s.storyCount) bits.push(`${s.galleryItemCount} gallery items`);
     if (!bits.length) bits.push(`${s.recordCount || 0} IDB recs, ${s.localStorageCount || 0} keys`);
     bits.push(fmtBytes(meta.approxBytes));
     sub.textContent = bits.join(' · ');
@@ -106,12 +112,20 @@ async function refreshVaultSummary() {
     main.appendChild(title);
     main.appendChild(sub);
 
+    if (s.sampleTitles && s.sampleTitles.length > 0) {
+      const sample = document.createElement('div');
+      sample.className = 'list-item-sub';
+      sample.style.color = '#34d399';
+      sample.textContent = s.sampleTitles.slice(0, 2).join(' · ');
+      main.appendChild(sample);
+    }
+
     const dlBtn = document.createElement('button');
-    dlBtn.textContent = 'JSON';
-    dlBtn.title = 'Download latest backup JSON';
+    dlBtn.textContent = 'Chat JSON';
+    dlBtn.title = 'Download clean chat & story export JSON (DadChat dad-full / Perchance chats — no generator code)';
     dlBtn.addEventListener('click', async () => {
       const snap = await getLatestSnapshotForOrigin(meta.origin);
-      if (snap) downloadSnapshotJson(snap);
+      if (snap) downloadPortableChatJson(snap);
     });
 
     row.appendChild(main);
@@ -157,7 +171,7 @@ async function runTabBackup(blobMode) {
   if (!activePerchanceTab) return;
   backupTabBtn.disabled = true;
   backupFullBtn.disabled = true;
-  showStatus('Capturing all Perchance frames in this tab...');
+  showStatus('Capturing runtime generator frames in this tab...');
   try {
     const res = await chrome.runtime.sendMessage({
       type: 'PCK_BACKUP_TAB',
@@ -169,10 +183,14 @@ async function runTabBackup(blobMode) {
     } else {
       const nonEmpty = (res.results || []).filter(r => r && !r.empty);
       const synced = nonEmpty.filter(r => r.diskSync && r.diskSync.synced).length;
+      const storiesFound = nonEmpty.reduce(
+        (acc, r) => acc + ((r.summary && (r.summary.threadCount + r.summary.storyCount)) || 0),
+        0
+      );
       showStatus(
         nonEmpty.length > 0
-          ? `Saved ${nonEmpty.length} frame(s) to Vault${synced ? ` & Sync Folder (${synced})` : ''}.`
-          : 'Checked frames (no IndexedDB/localStorage records found yet).'
+          ? `Saved ${nonEmpty.length} generator frame(s) (${storiesFound} stories/threads)${synced ? ` & Sync Folder` : ''}.`
+          : 'Checked frames (no runtime chat/story databases found in this tab yet).'
       );
       await refreshVaultSummary();
     }
@@ -187,11 +205,15 @@ backupFullBtn.addEventListener('click', () => runTabBackup('all'));
 
 backupAllBtn.addEventListener('click', async () => {
   backupAllBtn.disabled = true;
-  showStatus('Backing up all open Perchance tabs...');
+  showStatus('Backing up all open Perchance generator tabs...');
   try {
     const res = await chrome.runtime.sendMessage({ type: 'PCK_BACKUP_ALL_OPEN' });
-    const saved = ((res && res.results) || []).filter(r => r && !r.empty).length;
-    showStatus(`Backed up ${saved} active Perchance frame(s).`);
+    const saved = ((res && res.results) || []).filter(r => r && !r.empty);
+    const storiesFound = saved.reduce(
+      (acc, r) => acc + ((r.summary && (r.summary.threadCount + r.summary.storyCount)) || 0),
+      0
+    );
+    showStatus(`Backed up ${saved.length} generator frame(s) (${storiesFound} stories/threads).`);
     await refreshVaultSummary();
   } finally {
     backupAllBtn.disabled = false;
@@ -203,6 +225,7 @@ openVaultBtn.addEventListener('click', () => {
 });
 
 (async function init() {
+  await chrome.runtime.sendMessage({ type: 'PCK_RECONCILE_VAULT' }).catch(() => null);
   const res = await chrome.runtime.sendMessage({ type: 'PCK_GET_SETTINGS' }).catch(() => null);
   if (res && res.settings) {
     tipBtn.href = res.settings.tipUrl;

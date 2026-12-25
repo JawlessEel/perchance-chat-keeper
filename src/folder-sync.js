@@ -1,8 +1,17 @@
 // Add-only File System Access API writer for syncing snapshots to a user-chosen
 // local, Google Drive, OneDrive, Dropbox, or iCloud Drive folder.
 // Never deletes or overwrites historical snap-*.json files.
+// Also writes a clean, generator-code-free `chats-latest.json` (`type: "dad-full"` for DadChat)
+// whenever chat threads or RPG stories are present.
 
-import { safeSlug, originToShortId, scanAndRedactSecrets } from './codec.js';
+import { sanitizeFrameUrl } from './config.js';
+import {
+  extractPortableChatExport,
+  originToShortId,
+  safeSlug,
+  scanAndRedactSecrets,
+  summarizeSnapshot
+} from './codec.js';
 
 function formatStamp(isoOrMs) {
   const d = isoOrMs ? new Date(isoOrMs) : new Date();
@@ -80,6 +89,11 @@ export async function queryFolderAccess(dirHandle, requestIfPrompt = false) {
   return 'granted';
 }
 
+function shouldWritePortableChats(summary) {
+  if (!summary || typeof summary !== 'object') return false;
+  return Boolean(summary.isDadChat || summary.threadCount > 0 || summary.storyCount > 0);
+}
+
 export async function syncSnapshotToFolder(rootDirHandle, snapshot, options = {}) {
   const perm = await queryFolderAccess(rootDirHandle, Boolean(options.requestPermission));
   if (perm !== 'granted') {
@@ -87,15 +101,27 @@ export async function syncSnapshotToFolder(rootDirHandle, snapshot, options = {}
   }
 
   const redact = options.redactSecretsOnDisk !== false;
-  let exportSnap = snapshot;
+  const summary = snapshot.summary && snapshot.summary.isDadChat !== undefined
+    ? snapshot.summary
+    : summarizeSnapshot(snapshot);
+
+  let exportSnap = {
+    ...snapshot,
+    frameUrl: sanitizeFrameUrl(snapshot.frameUrl || snapshot.origin),
+    summary
+  };
+
   let redactedFields = [];
   if (redact) {
-    const lsCheck = scanAndRedactSecrets(snapshot.localStorage || {}, { redact: true });
-    const dbCheck = scanAndRedactSecrets(snapshot.databases || [], { redact: true });
-    redactedFields = [...lsCheck.findings.map(p => `localStorage.${p}`), ...dbCheck.findings.map(p => `databases.${p}`)];
+    const lsCheck = scanAndRedactSecrets(exportSnap.localStorage || {}, { redact: true });
+    const dbCheck = scanAndRedactSecrets(exportSnap.databases || [], { redact: true });
+    redactedFields = [
+      ...lsCheck.findings.map(p => `localStorage.${p}`),
+      ...dbCheck.findings.map(p => `databases.${p}`)
+    ];
     if (redactedFields.length > 0) {
       exportSnap = {
-        ...snapshot,
+        ...exportSnap,
         redactedFields,
         localStorage: lsCheck.output,
         databases: dbCheck.output
@@ -110,25 +136,45 @@ export async function syncSnapshotToFolder(rootDirHandle, snapshot, options = {}
   const existingLatest = await readJsonIfPresent(originDir, 'latest.json');
   const sha = String(exportSnap.contentHash || '').slice(0, 64) || 'nohash';
   const sha8 = sha.slice(0, 8);
+  const wantPortableChats = shouldWritePortableChats(summary);
+  const hasChatsFile = wantPortableChats ? await fileExists(originDir, 'chats-latest.json') : true;
 
-  if (existingLatest && existingLatest.contentHash === sha && !options.forceWrite) {
+  if (existingLatest && existingLatest.contentHash === sha && hasChatsFile && !options.forceWrite) {
     return { synced: true, deduplicated: true, folderName, filename: null, redactedFields };
   }
 
-  const stamp = formatStamp(exportSnap.capturedAt);
-  let snapFilename = `snap-${stamp}-${sha8}.json`;
-  let suffix = 1;
-  while (await fileExists(snapsDir, snapFilename)) {
-    const prev = await readJsonIfPresent(snapsDir, snapFilename);
-    if (prev && prev.contentHash === sha) {
-      return { synced: true, deduplicated: true, folderName, filename: snapFilename, redactedFields };
+  let snapFilename = null;
+  let deduplicated = false;
+  if (existingLatest && existingLatest.contentHash === sha && !options.forceWrite) {
+    deduplicated = true;
+  } else {
+    const stamp = formatStamp(exportSnap.capturedAt);
+    snapFilename = `snap-${stamp}-${sha8}.json`;
+    let suffix = 1;
+    while (await fileExists(snapsDir, snapFilename)) {
+      const prev = await readJsonIfPresent(snapsDir, snapFilename);
+      if (prev && prev.contentHash === sha) {
+        deduplicated = true;
+        break;
+      }
+      snapFilename = `snap-${stamp}-${sha8}-${suffix++}.json`;
     }
-    snapFilename = `snap-${stamp}-${sha8}-${suffix++}.json`;
+
+    const payloadText = JSON.stringify(exportSnap, null, 2);
+    if (!deduplicated) {
+      await writeTextFile(snapsDir, snapFilename, payloadText);
+    }
+    await writeTextFile(originDir, 'latest.json', payloadText);
   }
 
-  const payloadText = JSON.stringify(exportSnap, null, 2);
-  await writeTextFile(snapsDir, snapFilename, payloadText);
-  await writeTextFile(originDir, 'latest.json', payloadText);
+  let chatsExportFile = null;
+  if (wantPortableChats) {
+    const chatPayload = extractPortableChatExport(exportSnap, { redactSecrets: redact });
+    if (chatPayload) {
+      await writeTextFile(originDir, 'chats-latest.json', JSON.stringify(chatPayload, null, 2));
+      chatsExportFile = `${folderName}/chats-latest.json`;
+    }
+  }
 
   // Update root index.json (add/merge entry, never drop existing origins)
   const rootIndex = (await readJsonIfPresent(rootDirHandle, 'index.json')) || {
@@ -139,23 +185,26 @@ export async function syncSnapshotToFolder(rootDirHandle, snapshot, options = {}
   };
   rootIndex.updatedAt = new Date().toISOString();
   if (!rootIndex.origins || typeof rootIndex.origins !== 'object') rootIndex.origins = {};
+  const prevEntry = rootIndex.origins[exportSnap.origin] || {};
   rootIndex.origins[exportSnap.origin] = {
     origin: exportSnap.origin,
-    generatorSlug: exportSnap.generatorSlug || '',
-    generatorTitle: exportSnap.generatorTitle || '',
+    generatorSlug: exportSnap.generatorSlug || prevEntry.generatorSlug || '',
+    generatorTitle: exportSnap.generatorTitle || prevEntry.generatorTitle || '',
     folderName,
-    latestSnapshot: `${folderName}/snapshots/${snapFilename}`,
+    latestSnapshot: snapFilename ? `${folderName}/snapshots/${snapFilename}` : (prevEntry.latestSnapshot || `${folderName}/latest.json`),
+    latestChatsExport: chatsExportFile || prevEntry.latestChatsExport || null,
     contentHash: sha,
     capturedAt: exportSnap.capturedAt,
-    summary: exportSnap.summary || {}
+    summary
   };
   await writeTextFile(rootDirHandle, 'index.json', JSON.stringify(rootIndex, null, 2));
 
   return {
     synced: true,
-    deduplicated: false,
+    deduplicated,
     folderName,
     filename: snapFilename,
+    chatsExportFile,
     redactedFields
   };
 }

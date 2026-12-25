@@ -4,11 +4,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { DEFAULT_SETTINGS, normalizeSettings } from '../src/config.js';
+import {
+  DEFAULT_SETTINGS,
+  isRuntimeGeneratorOrigin,
+  normalizeSettings,
+  sanitizeFrameUrl
+} from '../src/config.js';
 import {
   computeContentHash,
+  convertExternalExportToSnapshot,
   decodeValue,
   encodeValue,
+  extractPortableChatExport,
   isOmittedPlaceholder,
   originToShortId,
   safeSlug,
@@ -113,6 +120,7 @@ test('manifest.json is valid MV3, enforces strict CSP, and references existing f
   const m = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
 
   assert.equal(m.manifest_version, 3);
+  assert.equal(m.version, '1.1.0');
   assert.ok(m.permissions.includes('unlimitedStorage'));
   assert.ok(m.permissions.includes('storage'));
   assert.equal(m.content_security_policy.extension_pages, "script-src 'self'; object-src 'self'");
@@ -140,16 +148,35 @@ test('normalizeSettings clamps bounds and enforces https tipUrl', () => {
   assert.equal(s.autoBackupMinutes, 120);
   assert.equal(s.keepVersionsPerOrigin, 1);
   assert.equal(s.blobMode, 'skip-large');
+  assert.equal(s.includeEditorDrafts, false);
   assert.equal(s.tipLabel, 'Buy Me a Coffee');
   assert.equal(s.tipUrl, 'https://ko-fi.com/jawless');
   assert.equal(DEFAULT_SETTINGS.tipUrl, 'https://ko-fi.com/jawless');
 
-  // Legacy bare placeholder upgrades automatically to https://ko-fi.com/jawless
   const sLegacy = normalizeSettings({ tipUrl: 'https://ko-fi.com/' });
   assert.equal(sLegacy.tipUrl, 'https://ko-fi.com/jawless');
 
   const sCustom = normalizeSettings({ tipUrl: 'https://buymeacoffee.com/jawless' });
   assert.equal(sCustom.tipUrl, 'https://buymeacoffee.com/jawless');
+});
+
+test('isRuntimeGeneratorOrigin filters editor root and utility subdomains; sanitizeFrameUrl strips hashes', () => {
+  assert.equal(isRuntimeGeneratorOrigin('https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org'), true);
+  assert.equal(isRuntimeGeneratorOrigin('imported://dad-chat-ranker'), true);
+  assert.equal(isRuntimeGeneratorOrigin('https://perchance.org'), false);
+  assert.equal(isRuntimeGeneratorOrigin('https://perchance.org', { includeEditorDrafts: true }), true);
+  assert.equal(isRuntimeGeneratorOrigin('https://upload.perchance.org', { includeEditorDrafts: true }), false);
+  assert.equal(isRuntimeGeneratorOrigin('https://comments-plugin.perchance.org'), false);
+  assert.equal(isRuntimeGeneratorOrigin('https://ads.perchance.org'), false);
+
+  assert.equal(
+    sanitizeFrameUrl('https://upload.perchance.org/embed#{"sessionToken":"do-not-save"}'),
+    'https://upload.perchance.org/embed'
+  );
+  assert.equal(
+    sanitizeFrameUrl('https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org/dad-chat-ranker?foo=1#bar'),
+    'https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org/dad-chat-ranker'
+  );
 });
 
 test('codec losslessly round-trips complex IndexedDB structured-clone values', async () => {
@@ -255,9 +282,139 @@ test('summarizeSnapshot extracts threads, characters, DadChat RPG stories, and g
   assert.ok(sum.sampleTitles.includes('DadChat World Engine Chronicle'));
 });
 
-test('scanAndRedactSecrets redacts API keys and tokens without touching story prose', () => {
+test('DadChat chatApp-db-kv-plugin extracts both active threads and saveslot:* stories into genuine dad-full JSON', () => {
+  const dadSnap = {
+    origin: 'https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org',
+    generatorSlug: 'dad-chat-ranker',
+    capturedAt: '2026-12-24T21:00:00.000Z',
+    localStorage: {},
+    databases: [
+      {
+        name: 'chatApp-db-kv-plugin',
+        version: 1,
+        stores: [
+          {
+            name: 'chatApp-store-kv-plugin',
+            records: [
+              {
+                key: 'config',
+                value: {
+                  aiName: 'Mara',
+                  characterBook: { c_active: { id: 'c_active', name: 'Mara Jade' } },
+                  worldBook: { w1: { id: 'w1', title: 'Outer Rim' } },
+                  lorebooks: { l1: { id: 'l1', title: 'Smugglers Code' } }
+                }
+              },
+              { key: 'current_thread_id', value: 't_blank' },
+              {
+                key: 'threads',
+                value: {
+                  t_blank: { id: 't_blank', title: 'New Chat', rootId: 'n0', nodes: { n0: { content: '' } } },
+                  t_live: {
+                    id: 't_live',
+                    title: 'The Camaro Offer',
+                    rootId: 'n1',
+                    nodes: { n1: { content: 'Engine idle' }, n2: { content: 'Headers roar' } }
+                  }
+                }
+              },
+              {
+                key: 'saveslot:slot_mv3mhiw5',
+                value: {
+                  version: 1,
+                  name: 'Save 10/11/2026',
+                  takenAt: '2026-10-11T09:30:27.000Z',
+                  data: {
+                    config: {
+                      characterBook: {
+                        c_slot1: { id: 'c_slot1', name: 'Talon Karrde' },
+                        c_slot2: { id: 'c_slot2', name: 'Booster Terrik' }
+                      }
+                    },
+                    threads: {
+                      t_slot_a: {
+                        id: 't_slot_a',
+                        title: 'Mara Tanker Girl Outfit',
+                        rootId: 's1',
+                        nodes: { s1: { content: 'Scene 1' }, s2: { content: 'Scene 2' }, s3: { content: 'Scene 3' } }
+                      },
+                      t_slot_b: {
+                        id: 't_slot_b',
+                        title: 'Aftermath at the Warehouses',
+                        rootId: 'w1',
+                        nodes: { w1: { content: 'Warehouse entry' } }
+                      }
+                    }
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
+  };
+
+  const sum = summarizeSnapshot(dadSnap);
+  assert.equal(sum.isDadChat, true);
+  assert.equal(sum.threadCount, 3, 'Should count 1 non-blank active thread + 2 save-slot threads and drop blank New Chat');
+  assert.equal(sum.saveSlotCount, 1);
+  assert.equal(sum.messageOrNodeCount, 6);
+  assert.equal(sum.characterCount, 3);
+  assert.equal(sum.lorebookCount, 2);
+  assert.ok(sum.sampleTitles.includes('The Camaro Offer'));
+  assert.ok(sum.sampleTitles.includes('Mara Tanker Girl Outfit'));
+
+  const dadFull = extractPortableChatExport(dadSnap);
+  assert.equal(dadFull.type, 'dad-full');
+  assert.equal(dadFull.appVersion, 'Dad-CORE v2.0');
+  assert.deepEqual(Object.keys(dadFull.threads).sort(), ['t_live', 't_slot_a', 't_slot_b']);
+  assert.equal(Object.keys(dadFull.config.characterBook).length, 3);
+  assert.equal(dadFull.currentThreadId, 't_live');
+});
+
+test('convertExternalExportToSnapshot imports native DadChat dad-full backup JSON cleanly', () => {
+  const nativeDadExport = {
+    type: 'dad-full',
+    version: 2,
+    appVersion: 'Dad-CORE v2.0',
+    date: '2026-12-25T02-59-48Z',
+    currentThreadId: 'th_1',
+    config: {
+      characterBook: {
+        ch1: { id: 'ch1', name: 'Ahsoka' },
+        ch2: { id: 'ch2', name: 'Rex' }
+      },
+      worldBook: { wb1: { title: 'Coruscant' } },
+      lorebooks: {}
+    },
+    threads: {
+      th_1: { id: 'th_1', title: 'Canyon Ambush', rootId: 'r1', nodes: { r1: { content: 'Ambush!' }, r2: { content: 'Cover!' } } },
+      th_2: { id: 'th_2', title: 'Parking Lot Standoff', rootId: 'r3', nodes: { r3: { content: 'Draw!' } } }
+    }
+  };
+
+  const importedSnap = convertExternalExportToSnapshot(nativeDadExport, {
+    filename: 'DCranker-full-backup-2026-12-25T02-59-48.json'
+  });
+  assert.ok(importedSnap);
+  assert.equal(importedSnap.generatorSlug, 'dad-chat-ranker');
+  assert.equal(importedSnap.origin, 'imported://dad-chat-ranker');
+  assert.equal(importedSnap.summary.isDadChat, true);
+  assert.equal(importedSnap.summary.threadCount, 2);
+  assert.equal(importedSnap.summary.characterCount, 2);
+
+  const reExported = extractPortableChatExport(importedSnap);
+  assert.equal(reExported.type, 'dad-full');
+  assert.equal(Object.keys(reExported.threads).length, 2);
+});
+
+test('scanAndRedactSecrets redacts API keys and embedded JSON sessionTokens without touching story prose', () => {
   const input = {
     story: 'He hid the secret map under the cabin floorboard.',
+    localStorage: {
+      userAuth: JSON.stringify({ user: 'jawless', sessionToken: 'tok_1234567890abcdef' })
+    },
     config: {
       openaiApiKey: 'sk-proj-1234567890abcdefghijklmnop',
       webhook_url: 'https://discord.com/api/webhooks/secret123456',
@@ -270,50 +427,94 @@ test('scanAndRedactSecrets redacts API keys and tokens without touching story pr
   assert.equal(output.config.theme, 'dark');
   assert.equal(output.config.openaiApiKey, '[REDACTED_BY_CHAT_KEEPER]');
   assert.equal(output.config.rawToken, '[REDACTED_BY_CHAT_KEEPER]');
-  assert.ok(findings.length >= 2);
+  assert.equal(JSON.parse(output.localStorage.userAuth).sessionToken, '[REDACTED_BY_CHAT_KEEPER]');
+  assert.ok(findings.length >= 3);
 });
 
-test('syncSnapshotToFolder writes add-only snapshots, deduplicates unchanged hashes, and redacts secrets', async () => {
+test('syncSnapshotToFolder writes add-only snapshots, chats-latest.json, deduplicates hashes, and strips frameUrl hashes', async () => {
   const root = new MockDirHandle('MyDriveBackups', 'granted');
   const snap1 = {
     format: 'perchance-chat-keeper-snapshot',
     version: 1,
-    origin: 'https://1a75b82f570e4fbc2b9dadeb286dab6c.perchance.org',
-    generatorSlug: 'daddy-ai-chat',
-    generatorTitle: 'DadChat',
+    origin: 'https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org',
+    frameUrl: 'https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org/embed#secretFragment',
+    generatorSlug: 'dad-chat-ranker',
+    generatorTitle: 'DadChat Ranker',
     capturedAt: '2026-12-24T19:20:00.000Z',
     localStorage: { apiKey: 'sk-live-1234567890abcdefghijklmnop', theme: 'dark' },
-    databases: [{ name: 'kv', version: 1, stores: [{ name: 's', records: [{ key: 'a', value: 'hello' }] }] }]
+    databases: [
+      {
+        name: 'chatApp-db-kv-plugin',
+        version: 1,
+        stores: [
+          {
+            name: 'chatApp-store-kv-plugin',
+            records: [
+              { key: 'config', value: { characterBook: { c1: { name: 'Mara' } } } },
+              { key: 'threads', value: { t1: { title: 'Yacht songs and weed', nodes: { n1: { content: 'Track 1' } } } } }
+            ]
+          }
+        ]
+      }
+    ]
   };
   snap1.summary = summarizeSnapshot(snap1);
   snap1.contentHash = await computeContentHash(snap1);
 
-  // 1st write -> writes snapshot + latest.json + index.json
+  // 1st write -> writes snapshot + latest.json + chats-latest.json + index.json
   const r1 = await syncSnapshotToFolder(root, snap1, { redactSecretsOnDisk: true });
   assert.equal(r1.synced, true);
   assert.equal(r1.deduplicated, false);
-  assert.equal(folderNameForSnapshot(snap1), 'daddy-ai-chat--1a75b82f570e');
+  assert.equal(folderNameForSnapshot(snap1), 'dad-chat-ranker--6788bc92b7dc');
 
-  // 2nd write with identical contentHash -> deduplicated, no new file added
+  const originDir = root.dirs.get('dad-chat-ranker--6788bc92b7dc');
+  assert.ok(originDir.files.has('chats-latest.json'), 'Should automatically write clean chats-latest.json');
+  const chatsLatest = JSON.parse(originDir.files.get('chats-latest.json'));
+  assert.equal(chatsLatest.type, 'dad-full');
+  assert.ok(chatsLatest.threads.t1);
+
+  const writtenLatest = JSON.parse(originDir.files.get('latest.json'));
+  assert.equal(writtenLatest.frameUrl, 'https://6788bc92b7dc8cdabc02ca7445cb1f46.perchance.org/embed');
+  assert.equal(writtenLatest.localStorage.apiKey, '[REDACTED_BY_CHAT_KEEPER]');
+  assert.equal(writtenLatest.localStorage.theme, 'dark');
+
+  // 2nd write with identical contentHash -> deduplicated, no new snapshot file added
   const r2 = await syncSnapshotToFolder(root, snap1, { redactSecretsOnDisk: true });
   assert.equal(r2.synced, true);
   assert.equal(r2.deduplicated, true);
 
-  const originDir = root.dirs.get('daddy-ai-chat--1a75b82f570e');
   const snapsDir = originDir.dirs.get('snapshots');
   assert.equal(snapsDir.files.size, 1);
-
-  // Verify secret was redacted on disk
-  const writtenLatest = JSON.parse(originDir.files.get('latest.json'));
-  assert.equal(writtenLatest.localStorage.apiKey, '[REDACTED_BY_CHAT_KEEPER]');
-  assert.equal(writtenLatest.localStorage.theme, 'dark');
 
   // 3rd write with new message -> adds 2nd snapshot without deleting the 1st!
   const snap2 = {
     ...snap1,
     capturedAt: '2026-12-24T19:25:00.000Z',
-    databases: [{ name: 'kv', version: 1, stores: [{ name: 's', records: [{ key: 'a', value: 'hello world 2' }] }] }]
+    databases: [
+      {
+        name: 'chatApp-db-kv-plugin',
+        version: 1,
+        stores: [
+          {
+            name: 'chatApp-store-kv-plugin',
+            records: [
+              { key: 'config', value: { characterBook: { c1: { name: 'Mara' } } } },
+              {
+                key: 'threads',
+                value: {
+                  t1: {
+                    title: 'Yacht songs and weed',
+                    nodes: { n1: { content: 'Track 1' }, n2: { content: 'Track 2' } }
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      }
+    ]
   };
+  snap2.summary = summarizeSnapshot(snap2);
   snap2.contentHash = await computeContentHash(snap2);
   const r3 = await syncSnapshotToFolder(root, snap2, { redactSecretsOnDisk: true });
   assert.equal(r3.synced, true);
@@ -322,8 +523,8 @@ test('syncSnapshotToFolder writes add-only snapshots, deduplicates unchanged has
 });
 
 test('safeSlug and originToShortId sanitize arbitrary inputs safely', () => {
-  assert.equal(safeSlug('../../etc/passwd'), '..-..-etc-passwd'.replace(/\.\./g, '..') ? safeSlug('../../etc/passwd') : '');
   assert.ok(!safeSlug('../../etc/passwd').includes('/'));
   assert.equal(originToShortId('https://perchance.org'), 'perchance-root');
+  assert.equal(originToShortId('imported://dad-chat-ranker'), 'dad-chat-ranker');
   assert.equal(originToShortId('https://1a75b82f570e4fbc2b9dadeb286dab6c.perchance.org'), '1a75b82f570e4fbc2b9dadeb286dab6c');
 });
