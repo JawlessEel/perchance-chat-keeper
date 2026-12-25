@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perchance Chat Keeper</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="popup-body">
+  <header class="topbar">
+    <div class="brand">
+      <img src="../icons/icon-48.png" alt="">
+      <span>Perchance Chat Keeper</span>
+    </div>
+    <a id="tipBtn" class="btn btn-tip" href="https://ko-fi.com/" target="_blank" rel="noopener noreferrer">♥ Tip Jar</a>
+  </header>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Active Tab</h2>
+      <span id="tabLockPill" class="pill">Checking...</span>
+    </div>
+    <div id="tabDesc" class="muted">Inspecting active tab...</div>
+    <div class="btn-row">
+      <button id="backupTabBtn" class="primary" disabled>Backup Tab Now</button>
+      <button id="backupFullBtn" disabled title="Include large images & media blobs">Full (+Images)</button>
+    </div>
+    <div id="popupStatus" class="status-banner" hidden></div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Vault &amp; Folder Sync</h2>
+      <span id="syncFolderPill" class="pill">Vault Only</span>
+    </div>
+    <div id="vaultStats" class="muted">Loading vault...</div>
+    <div class="btn-row">
+      <button id="openVaultBtn" class="primary">Open Vault &amp; Folder Sync</button>
+      <button id="backupAllBtn">Backup All Tabs</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-header">
+      <h2 class="card-title">Recent Saved Generators</h2>
+    </div>
+    <div id="recentList" class="list">
+      <div class="muted">No Perchance snapshots captured yet.</div>
+    </div>
+  </section>
+
+  <script type="module" src="popup.js"></script>
+</body>
+</html>

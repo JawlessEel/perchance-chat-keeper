@@ -1,0 +1,3 @@
+# Changelog — Perchance Chat Keeper
+
+- 2026-12-24 · Sheila · Initial v1.0.0 release: Manifest V3 Chrome extension with all-frames Perchance `navigator.storage.persist()` lock, passive MAIN-world write watcher, full structured-clone IndexedDB + `localStorage` codec, eviction-proof `unlimitedStorage` extension vault, add-only `showDirectoryPicker` local/cloud folder sync with API-key redaction, Bulk Origin Rescue sweeper + `tools/list-chrome-perchance-origins.py`, 1-click restore, dark-theme popup & Vault Studio UI with configurable Tip Jar link, Chrome Web Store `legal/PRIVACY.md`, and automated `node --test` suite.

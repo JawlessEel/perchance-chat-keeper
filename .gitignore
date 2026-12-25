@@ -1,0 +1,10 @@
+node_modules/
+dist/
+*.zip
+*.bak*
+tools/local-origins*.json
+tools/local-origins*.txt
+*.local.json
+*.local.md
+.env
+.env.*

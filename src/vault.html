@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Perchance Chat Keeper — Vault, Sync &amp; Rescue</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="vault-body">
+  <header class="topbar">
+    <div class="brand">
+      <img src="../icons/icon-128.png" alt="">
+      <span>Perchance Chat Keeper — Vault &amp; Sync Studio</span>
+    </div>
+    <div class="btn-row" style="margin-top:0">
+      <button id="backupOpenBtn" class="primary">Backup Open Perchance Tabs</button>
+      <button id="exportAllVaultBtn">Export Full Vault (.json)</button>
+      <label class="btn">
+        Import Backup (.json)
+        <input id="importJsonInput" type="file" accept=".json,application/json" hidden>
+      </label>
+      <a id="tipBtn" class="btn btn-tip" href="https://ko-fi.com/" target="_blank" rel="noopener noreferrer">♥ Tip Jar</a>
+    </div>
+  </header>
+
+  <section class="card">
+    <div class="card-header">
+      <div>
+        <h2 class="card-title">Automatic Disk / Cloud Folder Sync (Add-Only)</h2>
+        <div class="muted">Pick any local folder—or a folder inside Google Drive, Dropbox, OneDrive, or iCloud Drive—to keep permanent add-only JSON snapshots outside Chrome.</div>
+      </div>
+      <span id="folderStatusPill" class="pill">Not Connected</span>
+    </div>
+    <div class="btn-row">
+      <button id="chooseFolderBtn" class="primary">Choose Sync Folder...</button>
+      <button id="reauthFlushBtn" hidden>Re-authorize &amp; Flush Pending Snapshots</button>
+      <button id="flushNowBtn" hidden>Sync All Vault Items to Folder Now</button>
+      <button id="disconnectFolderBtn" class="danger" hidden>Disconnect Folder</button>
+    </div>
+    <div id="globalBanner" class="status-banner" hidden></div>
+  </section>
+
+  <div class="grid-2">
+    <div>
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Protected Generators &amp; Chat Origins (<span id="originCount">0</span>)</h2>
+          <input id="searchInput" type="text" placeholder="Filter by slug, character, story, or origin hash..." style="max-width: 270px;">
+        </div>
+        <div id="originsList" class="list">
+          <div class="muted">No snapshots stored yet. Open a Perchance generator or run Bulk Origin Rescue on the right.</div>
+        </div>
+      </section>
+    </div>
+
+    <div>
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Bulk Origin Rescue (Existing Chrome Storage)</h2>
+        </div>
+        <div class="muted">
+          Transfer existing <span class="mono">&lt;hash&gt;.perchance.org</span> IndexedDB &amp; localStorage origins from this Chrome profile into your eviction-proof Vault and Sync Folder. Load an origin list JSON/TXT or paste one origin/hash per line:
+        </div>
+        <div class="field" style="margin-top:8px">
+          <textarea id="rescueOriginsBox" placeholder="https://perchance.org&#10;https://1a75b82f570e4fbc2b9dadeb286dab6c.perchance.org"></textarea>
+        </div>
+        <div class="field">
+          <label for="rescueBlobMode">Binary Blob Mode During Rescue</label>
+          <select id="rescueBlobMode">
+            <option value="skip-large" selected>Chats, Stories &amp; Small Assets (skip single blobs &gt; 512 KB — fast)</option>
+            <option value="all">Full Rescue (include all gallery images &amp; large blobs)</option>
+            <option value="none">Text &amp; Metadata Only (skip all binary blobs)</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <label class="btn">
+            Load Origin List (.json/.txt)
+            <input id="loadOriginListInput" type="file" accept=".json,.txt" hidden>
+          </label>
+          <button id="startRescueBtn" class="primary">Start Bulk Rescue</button>
+          <button id="stopRescueBtn" class="danger" disabled>Stop</button>
+        </div>
+        <div class="progress-wrap" id="rescueProgressWrap" hidden>
+          <div class="progress-bar" id="rescueProgressBar"></div>
+        </div>
+        <div id="rescueStatus" class="status-banner mono" hidden></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title">Settings &amp; Tip Link</h2>
+        </div>
+        <label class="check-row">
+          <input id="setAutoPersist" type="checkbox">
+          <span>Request Chrome persistent storage lock (<span class="mono">navigator.storage.persist()</span>) on every Perchance frame</span>
+        </label>
+        <label class="check-row">
+          <input id="setAutoBackup" type="checkbox">
+          <span>Auto-snapshot active Perchance chats on write &amp; background timer</span>
+        </label>
+        <label class="check-row">
+          <input id="setRedactSecrets" type="checkbox">
+          <span>Redact API keys / tokens when writing JSON snapshots to Disk / Cloud Sync folder</span>
+        </label>
+        <div class="field">
+          <label for="setIntervalMin">Background Auto-Backup Interval (minutes)</label>
+          <input id="setIntervalMin" type="number" min="1" max="120" value="5">
+        </div>
+        <div class="field">
+          <label for="setKeepVersions">Rolling Versions Kept per Generator in Extension Vault</label>
+          <input id="setKeepVersions" type="number" min="1" max="50" value="10">
+        </div>
+        <div class="field">
+          <label for="setTipLabel">Tip Button Label</label>
+          <input id="setTipLabel" type="text" maxlength="32" placeholder="Tip Jar">
+        </div>
+        <div class="field">
+          <label for="setTipUrl">Tip Button URL (https:// Ko-fi, Buy Me a Coffee, Stripe, PayPal...)</label>
+          <input id="setTipUrl" type="url" placeholder="https://ko-fi.com/yourname">
+        </div>
+        <div class="btn-row">
+          <button id="saveSettingsBtn" class="primary">Save Settings</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script type="module" src="vault.js"></script>
+</body>
+</html>

@@ -1,0 +1,67 @@
+{
+  "manifest_version": 3,
+  "name": "Perchance Chat Keeper",
+  "version": "1.0.0",
+  "minimum_chrome_version": "116",
+  "description": "Locks Perchance browser storage against silent eviction, auto-backs up chats and stories to an eviction-proof vault and local/cloud folder, and restores in one click.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "alarms",
+    "tabs",
+    "downloads"
+  ],
+  "host_permissions": [
+    "https://perchance.org/*",
+    "https://*.perchance.org/*"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
+  "action": {
+    "default_popup": "src/popup.html",
+    "default_title": "Perchance Chat Keeper",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "options_page": "src/vault.html",
+  "background": {
+    "service_worker": "src/background.js",
+    "type": "module"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://perchance.org/*",
+        "https://*.perchance.org/*"
+      ],
+      "js": [
+        "src/page-watcher.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true,
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://perchance.org/*",
+        "https://*.perchance.org/*"
+      ],
+      "js": [
+        "src/content-agent.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ]
+}

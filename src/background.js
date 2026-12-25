@@ -1,0 +1,305 @@
+// MV3 Service Worker for Perchance Chat Keeper.
+// Coordinates storage-lock persistence, deduplicated Vault saves, automatic disk-folder sync,
+// active tab capture/restore, and sequential Bulk Origin Rescue across existing Chrome origins.
+
+import { ALARM_AUTO_BACKUP, normalizeSettings } from './config.js';
+import { computeContentHash, summarizeSnapshot } from './codec.js';
+import {
+  getSyncDirRecord,
+  listVaultOrigins,
+  markOriginDiskSynced,
+  saveSlugMapping,
+  storeSnapshotInVault,
+  getLatestSnapshotForOrigin
+} from './vault-db.js';
+import { queryFolderAccess, syncSnapshotToFolder } from './folder-sync.js';
+
+async function getSettings() {
+  const stored = await chrome.storage.local.get('settings');
+  return normalizeSettings(stored.settings);
+}
+
+async function saveSettings(partial) {
+  const current = await getSettings();
+  const next = normalizeSettings({ ...current, ...partial });
+  await chrome.storage.local.set({ settings: next });
+  await configureAlarm(next);
+  return next;
+}
+
+async function configureAlarm(settings) {
+  await chrome.alarms.clear(ALARM_AUTO_BACKUP);
+  if (settings.autoBackupEnabled) {
+    chrome.alarms.create(ALARM_AUTO_BACKUP, {
+      periodInMinutes: settings.autoBackupMinutes
+    });
+  }
+}
+
+async function updateBadge(status, text = '') {
+  try {
+    if (status === 'need-perm') {
+      await chrome.action.setBadgeBackgroundColor({ color: '#d97706' });
+      await chrome.action.setBadgeText({ text: 'SYNC' });
+    } else if (status === 'ok') {
+      await chrome.action.setBadgeBackgroundColor({ color: '#10b981' });
+      await chrome.action.setBadgeText({ text });
+    } else {
+      await chrome.action.setBadgeText({ text: '' });
+    }
+  } catch { /* ignore */ }
+}
+
+export async function ingestRawSnapshot(rawSnapshot, settingsOverride = null) {
+  if (!rawSnapshot || !rawSnapshot.origin) {
+    return { ok: false, reason: 'empty-snapshot' };
+  }
+  const hasDbs = Array.isArray(rawSnapshot.databases) && rawSnapshot.databases.length > 0;
+  const hasLs = rawSnapshot.localStorage && Object.keys(rawSnapshot.localStorage).length > 0;
+  if (!hasDbs && !hasLs) {
+    return { ok: true, empty: true, origin: rawSnapshot.origin };
+  }
+
+  const settings = settingsOverride || (await getSettings());
+  const summary = summarizeSnapshot(rawSnapshot);
+  const contentHash = await computeContentHash(rawSnapshot);
+
+  const enriched = {
+    ...rawSnapshot,
+    generatorSlug: rawSnapshot.generatorSlug || summary.inferredSlug || '',
+    contentHash,
+    summary
+  };
+
+  const vaultRes = await storeSnapshotInVault(enriched, {
+    keepVersions: settings.keepVersionsPerOrigin
+  });
+
+  // Attempt automatic disk/cloud folder sync if user configured a folder
+  let diskRes = { synced: false, reason: 'no-folder' };
+  const dirRec = await getSyncDirRecord();
+  if (dirRec && dirRec.handle) {
+    try {
+      const snapToSync = vaultRes.snapshot || (await getLatestSnapshotForOrigin(enriched.origin)) || enriched;
+      diskRes = await syncSnapshotToFolder(dirRec.handle, snapToSync, {
+        redactSecretsOnDisk: settings.redactSecretsOnDisk,
+        requestPermission: false
+      });
+      if (diskRes.synced) {
+        await markOriginDiskSynced(enriched.origin, vaultRes.snapshotId, contentHash);
+        await updateBadge('clear');
+      } else if (diskRes.reason && diskRes.reason.startsWith('permission-')) {
+        await updateBadge('need-perm');
+      }
+    } catch (err) {
+      diskRes = { synced: false, reason: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  return {
+    ok: true,
+    empty: false,
+    origin: enriched.origin,
+    contentHash,
+    summary,
+    storedInVault: vaultRes.stored,
+    deduplicated: vaultRes.deduplicated,
+    diskSync: diskRes
+  };
+}
+
+async function captureAllFramesInTab(tabId, options = {}) {
+  let frames = [];
+  try {
+    // Send to top frame & discover all child frames using webNavigation-free tabs messaging:
+    // chrome.tabs.sendMessage without frameId reaches all listening frames, returning the first;
+    // to reach EVERY Perchance iframe reliably, enumerate frames via chrome.scripting or frame-specific messages!
+    // Since we don't need scripting permission if tabs + content_scripts are active, wait:
+    // Without webNavigation/scripting, chrome.tabs.sendMessage(tabId, msg) only returns 1 sendResponse!
+    // So instead, broadcast a trigger message that asks EVERY frame in the tab to push its snapshot via runtime.sendMessage!
+  } catch { /* ignore */ }
+  return frames;
+}
+
+function requestTabFramesPush(tabId, options = {}, timeoutMs = 8000) {
+  return new Promise((resolve) => {
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const collected = [];
+    let settled = false;
+    let quietTimer = null;
+
+    function finish() {
+      if (settled) return;
+      settled = true;
+      chrome.runtime.onMessage.removeListener(onFrameReply);
+      clearTimeout(hardTimer);
+      if (quietTimer) clearTimeout(quietTimer);
+      resolve(collected);
+    }
+
+    function onFrameReply(msg, sender) {
+      if (!msg || msg.type !== 'PCK_FRAME_CAPTURE_PUSH' || msg.requestId !== requestId) return;
+      if (sender && sender.tab && sender.tab.id === tabId && msg.snapshot) {
+        collected.push(msg.snapshot);
+        if (quietTimer) clearTimeout(quietTimer);
+        quietTimer = setTimeout(finish, 650);
+      }
+    }
+
+    chrome.runtime.onMessage.addListener(onFrameReply);
+    const hardTimer = setTimeout(finish, timeoutMs);
+
+    chrome.tabs.sendMessage(tabId, {
+      type: 'PCK_BROADCAST_CAPTURE',
+      requestId,
+      options
+    }).catch(() => {
+      // No content script listening in this tab
+      setTimeout(finish, 200);
+    });
+  });
+}
+
+async function backupOpenPerchanceTabs(options = {}) {
+  const settings = await getSettings();
+  const tabs = await chrome.tabs.query({
+    url: ['https://perchance.org/*', 'https://*.perchance.org/*']
+  });
+  const results = [];
+  for (const tab of tabs) {
+    if (!tab.id) continue;
+    const snaps = await requestTabFramesPush(tab.id, {
+      blobMode: options.blobMode || settings.blobMode,
+      maxBlobBytes: settings.maxAutoBlobBytes,
+      requestPersist: settings.autoPersistLock
+    });
+    for (const snap of snaps) {
+      const res = await ingestRawSnapshot(snap, settings);
+      results.push(res);
+    }
+  }
+  return results;
+}
+
+export async function flushUnsyncedVaultToDisk() {
+  const settings = await getSettings();
+  const dirRec = await getSyncDirRecord();
+  if (!dirRec || !dirRec.handle) return { ok: false, reason: 'no-folder' };
+  const perm = await queryFolderAccess(dirRec.handle, false);
+  if (perm !== 'granted') return { ok: false, reason: `permission-${perm}` };
+
+  const origins = await listVaultOrigins();
+  let written = 0;
+  let skipped = 0;
+  for (const meta of origins) {
+    if (meta.lastDiskSyncedHash && meta.lastDiskSyncedHash === meta.latestHash) {
+      skipped += 1;
+      continue;
+    }
+    const latest = await getLatestSnapshotForOrigin(meta.origin);
+    if (!latest) continue;
+    const res = await syncSnapshotToFolder(dirRec.handle, latest, {
+      redactSecretsOnDisk: settings.redactSecretsOnDisk,
+      requestPermission: false
+    });
+    if (res.synced) {
+      await markOriginDiskSynced(meta.origin, latest.id, latest.contentHash);
+      if (res.deduplicated) skipped += 1;
+      else written += 1;
+    }
+  }
+  await updateBadge('clear');
+  return { ok: true, written, skipped, total: origins.length };
+}
+
+chrome.runtime.onInstalled.addListener(async () => {
+  const settings = await getSettings();
+  await configureAlarm(settings);
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  const settings = await getSettings();
+  await configureAlarm(settings);
+  const dirRec = await getSyncDirRecord();
+  if (dirRec && dirRec.handle) {
+    const perm = await queryFolderAccess(dirRec.handle, false);
+    if (perm !== 'granted') await updateBadge('need-perm');
+  }
+});
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name === ALARM_AUTO_BACKUP) {
+    const settings = await getSettings();
+    if (settings.autoBackupEnabled) {
+      await backupOpenPerchanceTabs();
+    }
+  }
+});
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return false;
+
+  if (msg.type === 'PCK_MAP_ORIGIN') {
+    saveSlugMapping(msg.origin, msg.generatorSlug, msg.generatorTitle)
+      .then(() => sendResponse({ ok: true }))
+      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_AUTO_SNAPSHOT') {
+    getSettings().then(async (settings) => {
+      if (!settings.autoBackupEnabled && msg.reason !== 'manual') {
+        sendResponse({ ok: true, skipped: true });
+        return;
+      }
+      const res = await ingestRawSnapshot(msg.snapshot, settings);
+      sendResponse(res);
+    }).catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_GET_SETTINGS') {
+    getSettings().then(settings => sendResponse({ ok: true, settings }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_SAVE_SETTINGS') {
+    saveSettings(msg.settings || {})
+      .then(settings => sendResponse({ ok: true, settings }))
+      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_BACKUP_TAB') {
+    (async () => {
+      const settings = await getSettings();
+      const snaps = await requestTabFramesPush(msg.tabId, {
+        blobMode: msg.blobMode || settings.blobMode,
+        maxBlobBytes: settings.maxAutoBlobBytes,
+        requestPersist: true
+      });
+      const results = [];
+      for (const s of snaps) {
+        results.push(await ingestRawSnapshot(s, settings));
+      }
+      sendResponse({ ok: true, frameCount: snaps.length, results });
+    })().catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_BACKUP_ALL_OPEN') {
+    backupOpenPerchanceTabs({ blobMode: msg.blobMode })
+      .then(results => sendResponse({ ok: true, results }))
+      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  if (msg.type === 'PCK_FLUSH_TO_DISK') {
+    flushUnsyncedVaultToDisk()
+      .then(res => sendResponse(res))
+      .catch(err => sendResponse({ ok: false, error: String(err) }));
+    return true;
+  }
+
+  return false;
+});
