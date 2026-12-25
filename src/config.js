@@ -9,7 +9,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   keepVersionsPerOrigin: 10,
   redactSecretsOnDisk: true,
   tipLabel: 'Tip Jar',
-  tipUrl: 'https://ko-fi.com/'
+  tipUrl: 'https://ko-fi.com/jawless'
 });
 
 export const VAULT_DB_NAME = 'PerchanceChatKeeperVault';
@@ -31,6 +31,8 @@ export function normalizeSettings(raw = {}) {
   s.redactSecretsOnDisk = Boolean(s.redactSecretsOnDisk);
   s.tipLabel = String(s.tipLabel || 'Tip Jar').trim().slice(0, 32) || 'Tip Jar';
   const url = String(s.tipUrl || '').trim();
-  s.tipUrl = /^https:\/\//i.test(url) ? url : DEFAULT_SETTINGS.tipUrl;
+  s.tipUrl = /^https:\/\//i.test(url) && !/^https:\/\/ko-fi\.com\/?$/i.test(url)
+    ? url
+    : DEFAULT_SETTINGS.tipUrl;
   return s;
 }

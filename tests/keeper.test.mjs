@@ -141,10 +141,15 @@ test('normalizeSettings clamps bounds and enforces https tipUrl', () => {
   assert.equal(s.keepVersionsPerOrigin, 1);
   assert.equal(s.blobMode, 'skip-large');
   assert.equal(s.tipLabel, 'Buy Me a Coffee');
-  assert.equal(s.tipUrl, DEFAULT_SETTINGS.tipUrl);
+  assert.equal(s.tipUrl, 'https://ko-fi.com/jawless');
+  assert.equal(DEFAULT_SETTINGS.tipUrl, 'https://ko-fi.com/jawless');
 
-  const s2 = normalizeSettings({ tipUrl: 'https://ko-fi.com/jawless' });
-  assert.equal(s2.tipUrl, 'https://ko-fi.com/jawless');
+  // Legacy bare placeholder upgrades automatically to https://ko-fi.com/jawless
+  const sLegacy = normalizeSettings({ tipUrl: 'https://ko-fi.com/' });
+  assert.equal(sLegacy.tipUrl, 'https://ko-fi.com/jawless');
+
+  const sCustom = normalizeSettings({ tipUrl: 'https://buymeacoffee.com/jawless' });
+  assert.equal(sCustom.tipUrl, 'https://buymeacoffee.com/jawless');
 });
 
 test('codec losslessly round-trips complex IndexedDB structured-clone values', async () => {
